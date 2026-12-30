@@ -36,6 +36,11 @@ LOCAL_GUIDES = {
     "en": Path(__file__).parent / "knowledge" / "geo_writing_guide_en.md",
 }
 
+HTML_TAG_RE = re.compile(
+    r"<\s*/?\s*(p|h[1-6]|ul|ol|li|div|span|strong|em|b|i|br|blockquote|pre|code|table|tr|td|th|section|article)\b",
+    re.I,
+)
+
 st.set_page_config(
     page_title="GEO- & Semantik-Auditor",
     page_icon="🚀",
@@ -94,8 +99,18 @@ def load_github_playbook(lang_code: str, token: str = "") -> tuple[str, str]:
 
 
 # ==============================================================================
-# 2. TEXT-EXTRAKTION & CHUNKING
+# 2. TEXT-EXTRAKTION, RICH-PASTE & CHUNKING
 # ==============================================================================
+def ist_html_inhalt(payload: str) -> bool:
+    """Erkennt zuverlässig HTML-Markup statt bloßem Markdown oder Vergleichszeichen."""
+    stripped = payload.strip()
+    if not stripped:
+        return False
+    if stripped.lower().startswith(("<!doctype html", "<html")):
+        return True
+    return bool(HTML_TAG_RE.search(stripped))
+
+
 def html_zu_strukturiertem_text(raw_html: str) -> str:
     """Extrahiert Haupttext und erhält H1–H6 sowie Listen grob als Markdown."""
     cleaned = re.sub(
@@ -139,7 +154,7 @@ def extrahiere_text_aus_upload(uploaded_file) -> tuple[str, str]:
     """Gibt (text_fuer_audit, format_hinweis) aus einer hochgeladenen Datei zurück."""
     raw = uploaded_file.getvalue().decode("utf-8", errors="replace")
     suffix = Path(uploaded_file.name).suffix.lower()
-    if suffix in {".html", ".htm"}:
+    if suffix in {".html", ".htm"} or ist_html_inhalt(raw):
         return html_zu_strukturiertem_text(raw), "HTML → strukturiert"
     return raw, suffix.lstrip(".") or "text"
 
@@ -163,12 +178,14 @@ def lade_text_von_url(url: str) -> tuple[str, str]:
         content_type = (resp.headers.get("Content-Type") or "").lower()
         raw = resp.read().decode("utf-8", errors="replace")
 
-    if "html" in content_type or "<html" in raw[:500].lower():
+    if "html" in content_type or ist_html_inhalt(raw[:2000]):
         return html_zu_strukturiertem_text(raw), "URL (HTML → strukturiert)"
     return raw.strip(), "URL (Text/Markdown)"
 
 
-def split_into_chunks(text: str, max_chars: int = CHUNK_SIZE, max_chunks: int = MAX_CHUNKS) -> List[str]:
+def split_into_chunks(
+    text: str, max_chars: int = CHUNK_SIZE, max_chunks: int = MAX_CHUNKS
+) -> List[str]:
     """Teilt den Text an Absatzgrenzen in Chunks für lückenlose Prüfung."""
     paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
     if not paragraphs:
@@ -203,7 +220,7 @@ def split_into_chunks(text: str, max_chars: int = CHUNK_SIZE, max_chunks: int = 
 
 
 def rich_paste_editor(labels: dict, height: int = 240) -> str:
-    """Ermöglicht Copy & Paste mit sichtbarer Formatierung (contenteditable)."""
+    """Ermöglicht Copy & Paste mit sichtbarer Formatierung + HTML-Erkennung."""
     component_html = f"""
     <div style="font-family: system-ui, -apple-system, sans-serif;">
       <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
@@ -228,25 +245,64 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
         </button>
         <span id="status" style="font-size:12px; color:#4b5563;"></span>
       </div>
+      <textarea id="html_source" readonly
+                style="width:100%; height:72px; margin-top:8px; font-family:monospace; font-size:11px;
+                       border:1px solid #e2e8f0; border-radius:6px; padding:8px; background:#f8fafc; color:#334155;"
+                placeholder="{html.escape(labels["html_source_placeholder"])}"></textarea>
     </div>
     <script>
+      const editor = document.getElementById('editor');
+      const htmlSource = document.getElementById('html_source');
+      const statusEl = document.getElementById('status');
+
+      function syncHtmlSource() {{
+        htmlSource.value = editor.innerHTML.trim();
+      }}
+
       function fmt(cmd, val = null) {{
+        editor.focus();
         document.execCommand(cmd, false, val);
+        syncHtmlSource();
       }}
+
       function clearEditor() {{
-        document.getElementById('editor').innerHTML = '';
+        editor.innerHTML = '';
+        htmlSource.value = '';
+        statusEl.textContent = '';
       }}
+
+      editor.addEventListener('paste', (e) => {{
+        const clipboard = e.clipboardData || window.clipboardData;
+        const pastedHtml = clipboard ? clipboard.getData('text/html') : '';
+        if (pastedHtml) {{
+          e.preventDefault();
+          document.execCommand('insertHTML', false, pastedHtml);
+          setTimeout(() => {{
+            syncHtmlSource();
+            statusEl.textContent = {labels["html_detected_msg"]!r};
+          }}, 0);
+        }} else {{
+          setTimeout(syncHtmlSource, 0);
+        }}
+      }});
+
+      editor.addEventListener('input', syncHtmlSource);
+
       function copyHtmlToClipboard() {{
-        const htmlContent = document.getElementById('editor').innerHTML;
+        syncHtmlSource();
+        const htmlContent = htmlSource.value;
+        if (!htmlContent) return;
         navigator.clipboard.writeText(htmlContent).then(() => {{
-          document.getElementById('status').textContent = {labels["copied_msg"]!r};
+          statusEl.textContent = {labels["copied_msg"]!r};
         }}).catch(() => {{
-          document.getElementById('status').textContent = {labels["copy_err_msg"]!r};
+          htmlSource.select();
+          document.execCommand('copy');
+          statusEl.textContent = {labels["copied_msg"]!r};
         }});
       }}
     </script>
     """
-    components.html(component_html, height=height + 120, scrolling=False)
+    components.html(component_html, height=height + 205, scrolling=False)
     return st.text_area(
         labels["paste_payload_label"],
         height=140,
@@ -271,6 +327,8 @@ UI_TEXT = {
         "input_tabs": ["Formatiert / Text", "Datei-Upload", "URL"],
         "input_modes": ["Formatierter Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Hier formatierten Text einfügen (Strg+V / Cmd+V)...",
+        "html_source_placeholder": "Erkanntes HTML erscheint hier automatisch beim Einfügen...",
+        "html_detected_msg": "HTML erkannt – bitte unten einfügen oder kopieren.",
         "copy_html_btn": "HTML für Audit kopieren",
         "clear_btn": "Leeren",
         "copied_msg": "HTML kopiert – jetzt unten einfügen.",
@@ -299,6 +357,10 @@ UI_TEXT = {
         "download_pdf": "📄 PDF herunterladen",
         "download_html": "🌐 HTML-Report herunterladen (PDF-Fallback)",
         "pdf_fallback_info": "WeasyPrint ist in dieser Umgebung nicht verfügbar – Export läuft als HTML.",
+        "variance_disclaimer": (
+            "Hinweis: Eine mathematische 100-%-Garantie gegen LLM-Varianz gibt es bei generativen Modellen nie – "
+            "für wirklich reproduzierbare Checks empfiehlt sich zusätzlich ein zweiter Audit-Lauf als „Diff-Check“."
+        ),
         "tabs": ["Entitäten", "Textstellen", "Bausteine", "Master-Text"],
         "master_label": "Optimierter Text (Roh-Markdown)",
         "master_raw_exp": "Roh-Markdown zum Kopieren",
@@ -337,6 +399,7 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
 - Behalte ALLE eindeutigen Befunde bei (nichts weglassen, nur exakte Duplikate zusammenführen).
 - Erstelle einen flüssigen, lückenlos GEO-optimierten `komplett_optimierter_text` auf DEUTSCH.
 - Nutze [Platzhalter] für fehlende Fakten/Quellen.
+- Hinweis: Eine mathematische 100-%-Garantie gegen LLM-Varianz gibt es bei generativen Modellen nie – für wirklich reproduzierbare Checks empfiehlt sich zusätzlich ein zweiter Audit-Lauf als „Diff-Check“.
 """,
     },
     "en": {
@@ -351,6 +414,8 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "input_tabs": ["Formatted / Text", "File Upload", "URL"],
         "input_modes": ["Formatted Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Paste formatted text here (Ctrl+V / Cmd+V)...",
+        "html_source_placeholder": "Detected HTML appears here automatically on paste...",
+        "html_detected_msg": "HTML detected – paste it below or copy.",
         "copy_html_btn": "Copy HTML for audit",
         "clear_btn": "Clear",
         "copied_msg": "HTML copied – paste it below.",
@@ -379,6 +444,10 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "download_pdf": "📄 Download PDF",
         "download_html": "🌐 Download HTML report (PDF fallback)",
         "pdf_fallback_info": "WeasyPrint is unavailable in this environment – exporting HTML instead.",
+        "variance_disclaimer": (
+            "Note: Generative models never offer a 100% mathematical guarantee against LLM variance – "
+            "for truly reproducible checks, running a second audit as a “diff check” is recommended."
+        ),
         "tabs": ["Entities", "Passages", "Blocks", "Master Text"],
         "master_label": "Optimized text (raw Markdown)",
         "master_raw_exp": "Raw Markdown to copy",
@@ -417,6 +486,7 @@ You are a managing editor for Generative Engine Optimization (GEO). Merge all se
 - Retain ALL distinct findings (do not drop issues; only deduplicate exact repeats).
 - Produce a fluent, GEO-optimized `komplett_optimierter_text` in ENGLISH.
 - Use [brackets] for missing facts/sources.
+- Note: Generative models never offer a 100% mathematical guarantee against LLM variance – for truly reproducible checks, running a second audit as a “diff check” is recommended.
 """,
     },
 }
@@ -659,6 +729,7 @@ def erstelle_report_html(
             .score-cell {{ display: table-cell; width: 110px; text-align: center; background: {score_bg}; color: {score_color}; border-radius: 6px; padding: 10px; }}
             .score-num {{ font-size: 22pt; font-weight: bold; }}
             .exec-cell {{ display: table-cell; vertical-align: middle; padding-left: 14px; }}
+            .disclaimer-box {{ background: #fefce8; border-left: 3px solid #ca8a04; padding: 8px 11px; font-size: 8.5pt; color: #713f12; margin-bottom: 16px; border-radius: 4px; }}
             h2 {{ font-size: 12.5pt; border-bottom: 1px solid #d1d5db; margin-top: 20px; }}
             .card {{ border: 1px solid #d1d5db; border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; break-inside: avoid; }}
             .step-num {{ font-weight: bold; display: block; margin-bottom: 4px; }}
@@ -686,6 +757,7 @@ def erstelle_report_html(
             <div class="score-cell"><div class="score-num">{score}/100</div><div>{html.escape(t["metric_score"])}</div></div>
             <div class="exec-cell"><strong>{html.escape(t["pdf_summary"])}:</strong><br>{html.escape(report.executive_summary)}</div>
         </div>
+        <div class="disclaimer-box">{html.escape(t["variance_disclaimer"])}</div>
         <h2>{html.escape(t["pdf_sec1"])}</h2>{entitaeten_html}
         <h2>{html.escape(t["pdf_sec2"])}</h2>{stellen_html}
         <h2>{html.escape(t["pdf_sec3"])}</h2>{bausteine_html}
@@ -749,7 +821,7 @@ with tab_txt:
     if mode == t["input_modes"][0]:
         raw_payload = rich_paste_editor(t)
         if raw_payload.strip():
-            if "<" in raw_payload and ">" in raw_payload:
+            if ist_html_inhalt(raw_payload):
                 rohtext = html_zu_strukturiertem_text(raw_payload)
                 format_hinweis = "Rich-Paste (HTML → strukturiert)"
             else:
@@ -837,7 +909,10 @@ if start_clicked:
     progress = st.progress(0.0)
 
     for idx, chunk in enumerate(chunks, start=1):
-        progress.progress((idx - 1) / (len(chunks) + 1), text=t["spinner_chunk"].format(idx=idx, total=len(chunks)))
+        progress.progress(
+            (idx - 1) / (len(chunks) + 1),
+            text=t["spinner_chunk"].format(idx=idx, total=len(chunks)),
+        )
         chunk_prompt = f"""
         SECTION: {idx} of {len(chunks)}
         OUTPUT_LANGUAGE: {lang_choice}
@@ -887,7 +962,6 @@ if start_clicked:
     )
     report = merge_resp.parsed or GeoAuditReport.model_validate_json(merge_resp.text)
 
-    # Sicherstellen, dass kein Chunk-Befund beim Merge verloren geht
     merged_final = merge_chunk_findings([
         ChunkAuditFindings(
             entitaeten_semantik_check=report.entitaeten_semantik_check,
@@ -949,6 +1023,7 @@ if "geo_report" in st.session_state:
         )
 
     st.write(report.executive_summary)
+    st.info(ui["variance_disclaimer"])
 
     tab1, tab2, tab3, tab4 = st.tabs(ui["tabs"])
     with tab1:
