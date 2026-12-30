@@ -3,6 +3,7 @@ import html
 import os
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
@@ -817,10 +818,15 @@ def lade_text_von_url(url: str) -> tuple[str, str]:
             "Cache-Control": "no-cache",
         },
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        content_type = (resp.headers.get("Content-Type") or "").lower()
-        content_encoding = (resp.headers.get("Content-Encoding") or "").lower()
-        raw_bytes = resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+            content_encoding = (resp.headers.get("Content-Encoding") or "").lower()
+            raw_bytes = resp.read()
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"HTTP {exc.code} ({exc.reason})") from exc
+    except urllib.error.URLError as exc:
+        raise ValueError(f"Netzwerkfehler: {exc.reason}") from exc
 
     if "gzip" in content_encoding:
         try:
@@ -1487,6 +1493,9 @@ if start_clicked:
         st.stop()
     if len(rohtext.strip()) < 50:
         st.error(t["err_short"].format(n=len(rohtext.strip())))
+        if input_source == t["input_sources"][1] and html_payload.strip():
+            with st.expander("Extrahiertes HTML (Diagnose)", expanded=True):
+                st.code(html_payload, language="html")
         st.stop()
     if len(rohtext) > MAX_ZEICHEN:
         st.error(f"{t['err_long']} ({len(rohtext):,} / {MAX_ZEICHEN:,}).")
