@@ -5,15 +5,23 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import List, Literal
+from urllib.parse import urlparse
 
 import streamlit as st
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 from streamlit.errors import StreamlitSecretNotFoundError
-from weasyprint import HTML
 
-MAX_ZEICHEN = 800000
+try:
+    from weasyprint import HTML as WeasyHTML
+
+    WEASYPRINT_AVAILABLE = True
+except Exception:
+    WeasyHTML = None
+    WEASYPRINT_AVAILABLE = False
+
+MAX_ZEICHEN = 15000
 
 # Optional: GitHub-Knowledge-Base als Datenquelle (mit lokalem Fallback)
 GITHUB_GUIDES = {
@@ -33,7 +41,7 @@ st.set_page_config(
 
 
 # ==============================================================================
-# 1. API-KEY-LOADER (STREAMLIT SECRETS FIRST)
+# 1. API-KEY-LOADER & GITHUB-PLAYBOOK
 # ==============================================================================
 def get_gemini_api_key() -> str:
     """Liest GEMINI_API_KEY primär aus Streamlit Secrets (mit Env-Fallback)."""
@@ -43,7 +51,6 @@ def get_gemini_api_key() -> str:
             return str(secret_key).strip()
     except StreamlitSecretNotFoundError:
         pass
-
     return os.getenv("GEMINI_API_KEY", "").strip()
 
 
@@ -80,38 +87,125 @@ def load_github_playbook(lang_code: str, token: str = "") -> tuple[str, str]:
         if content:
             return content, f"Lokal ({local_path.name})"
 
-    return "", "Standard-Prompt (kein Playbook geladen)"
+    return "", "Standard-Prompt"
 
 
 # ==============================================================================
-# 2. SPRACHKONFIGURATION (DE / EN)
+# 2. TEXT-EXTRAKTION (DATEI & URL)
+# ==============================================================================
+def html_zu_strukturiertem_text(raw_html: str) -> str:
+    """Extrahiert Haupttext und erhält H1–H6 sowie Listen grob als Markdown."""
+    cleaned = re.sub(
+        r"<(script|style|noscript|svg|nav|footer|header|aside)[^>]*>.*?</\1>",
+        " ",
+        raw_html,
+        flags=re.S | re.I,
+    )
+    main_match = re.search(
+        r"<(main|article)[^>]*>(.*?)</\1>", cleaned, flags=re.S | re.I
+    )
+    if main_match:
+        cleaned = main_match.group(2)
+
+    cleaned = re.sub(
+        r"<h([1-6])[^>]*>(.*?)</h\1>",
+        lambda m: f"\n\n{'#' * int(m.group(1))} {re.sub(r'<[^>]+>', ' ', m.group(2)).strip()}\n\n",
+        cleaned,
+        flags=re.S | re.I,
+    )
+    cleaned = re.sub(
+        r"<li[^>]*>(.*?)</li>",
+        lambda m: f"\n- {re.sub(r'<[^>]+>', ' ', m.group(1)).strip()}",
+        cleaned,
+        flags=re.S | re.I,
+    )
+    cleaned = re.sub(
+        r"</(p|div|tr|blockquote|section|pre)>", "\n\n", cleaned, flags=re.I
+    )
+    cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+
+    text = html.unescape(cleaned)
+    text = re.sub(r"[ \t\r]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text
+
+
+def extrahiere_text_aus_upload(uploaded_file) -> tuple[str, str]:
+    """Gibt (text_fuer_audit, format_hinweis) aus einer hochgeladenen Datei zurück."""
+    raw = uploaded_file.getvalue().decode("utf-8", errors="replace")
+    suffix = Path(uploaded_file.name).suffix.lower()
+    if suffix in {".html", ".htm"}:
+        return html_zu_strukturiertem_text(raw), "HTML → strukturiert"
+    return raw, suffix.lstrip(".") or "text"
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def lade_text_von_url(url: str) -> tuple[str, str]:
+    """Lädt eine URL und gibt (extrahierter_text, status_info) zurück."""
+    cleaned_url = url.strip()
+    parsed = urlparse(cleaned_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("Bitte eine gültige http:// oder https:// URL eingeben.")
+
+    req = urllib.request.Request(
+        cleaned_url,
+        headers={
+            "User-Agent": "Mozilla/5.0 (compatible; GEO-Auditor/1.0)",
+            "Accept": "text/html,text/plain,text/markdown;q=0.9,*/*;q=0.8",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=12) as resp:
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        raw = resp.read().decode("utf-8", errors="replace")
+
+    if "html" in content_type or "<html" in raw[:500].lower():
+        return html_zu_strukturiertem_text(raw), "URL (HTML → strukturiert)"
+    return raw.strip(), "URL (Text/Markdown)"
+
+
+# ==============================================================================
+# 3. SPRACHKONFIGURATION (DE / EN)
 # ==============================================================================
 UI_TEXT = {
     "de": {
         "title": "🚀 GEO- & Semantik-Auditor",
-        "caption": "Gesamt-Audit in einem Durchlauf – Prüfung & Ausgabe wählbar in Deutsch oder Englisch.",
+        "caption": "Gesamt-Audit in einem Durchlauf – Prüfung & Ausgabe in Deutsch oder Englisch.",
         "sidebar_header": "Einstellungen",
         "lang_label": "Sprache (Check & Ausgabe)",
         "use_gh_label": "GitHub-Playbook als Datenquelle nutzen",
         "model_label": "KI-Modell",
         "query_label": "Ziel-Suchanfrage / Keyword (optional)",
         "focus_label": "Stil & Schwerpunkt (optional)",
-        "text_label": "Dein Text",
-        "text_placeholder": f"Text einfügen (50 bis {MAX_ZEICHEN:,} Zeichen)...",
+        "input_tabs": ["Markdown / Text", "Datei-Upload", "URL"],
+        "text_label": "Dein Text (Markdown / strukturiert)",
+        "text_placeholder": f"Text oder Markdown einfügen (50 bis {MAX_ZEICHEN:,} Zeichen)...",
+        "upload_label": "Formatierte Datei laden (.md, .html, .txt)",
+        "url_label": "Seiten-URL",
+        "url_placeholder": "https://beispiel.de/artikel",
+        "url_btn": "URL laden",
+        "url_preview": "Extrahierter Inhalt (vor dem Audit prüfbar)",
+        "preview_exp": "Formatierte Vorschau (Markdown)",
         "char_count": "Zeichen",
         "start_btn": "Gesamt-Audit starten",
-        "spinner": "Führe GEO-Audit durch & generiere PDF...",
+        "spinner": "Führe GEO-Audit durch & erstelle Export...",
         "err_key": "Kein `GEMINI_API_KEY` gefunden. Bitte in `.streamlit/secrets.toml` oder Streamlit-Secrets hinterlegen.",
         "err_short": "Bitte mindestens 50 Zeichen eingeben.",
         "err_long": "Text zu lang",
+        "err_url": "URL konnte nicht geladen werden",
         "metric_score": "GEO-Score",
         "metric_spots": "Textstellen",
         "download_pdf": "📄 PDF herunterladen",
+        "download_html": "🌐 HTML-Report herunterladen (PDF-Fallback)",
+        "pdf_fallback_info": "WeasyPrint ist in dieser Umgebung nicht verfügbar – Export läuft als HTML.",
         "tabs": ["Entitäten", "Textstellen", "Bausteine", "Master-Text"],
-        "master_label": "Optimierter Text",
+        "master_label": "Optimierter Text (Roh-Markdown)",
+        "master_raw_exp": "Roh-Markdown zum Kopieren",
         "pdf_super": "Generative Engine Optimization (GEO) • Gesamt-Audit",
         "pdf_query": "Ziel-Suchanfrage",
         "pdf_focus": "Prüf-Schwerpunkt",
+        "pdf_format": "Eingabeformat",
         "pdf_source": "Datenquelle",
         "pdf_date": "Erstellt am",
         "pdf_summary": "Gesamtbewertung",
@@ -125,7 +219,7 @@ UI_TEXT = {
         "default_focus": "Alle 7 GEO- & Semantik-Kriterien",
         "sys_prompt": """
 Du bist ein leitender Auditor und Redakteur für Generative Engine Optimization (GEO), Semantik und RAG.
-Prüfe den eingereichten Text in EINEM Durchlauf und liefere ALLE Ausgaben (inkl. JSON-Felder, Kategorien, Begründungen und Master-Text) ausschließlich auf DEUTSCH.
+Prüfe den eingereichten Text in EINEM Durchlauf und liefere ALLE Ausgaben (inkl. Kategorien, Begründungen, Vorschlägen und Master-Text) ausschließlich auf DEUTSCH.
 
 Stil- und Qualitätsprinzip:
 - Flüssig, lebendig, natürlich und angenehm zu lesen – keine leeren Werbefloskeln, keine erfundenen Zahlen/Quellen.
@@ -135,29 +229,41 @@ Stil- und Qualitätsprinzip:
     },
     "en": {
         "title": "🚀 GEO & Semantic Auditor",
-        "caption": "Full single-pass audit – check & output selectable in English or German.",
+        "caption": "Full single-pass audit – check & output in English or German.",
         "sidebar_header": "Settings",
         "lang_label": "Language (Check & Output)",
         "use_gh_label": "Use GitHub playbook as data source",
         "model_label": "AI Model",
         "query_label": "Target search query / keyword (optional)",
         "focus_label": "Style & focus (optional)",
-        "text_label": "Your text",
-        "text_placeholder": f"Paste your text (50 to {MAX_ZEICHEN:,} characters)...",
+        "input_tabs": ["Markdown / Text", "File Upload", "URL"],
+        "text_label": "Your text (Markdown / structured)",
+        "text_placeholder": f"Paste text or Markdown (50 to {MAX_ZEICHEN:,} characters)...",
+        "upload_label": "Upload formatted file (.md, .html, .txt)",
+        "url_label": "Page URL",
+        "url_placeholder": "https://example.com/article",
+        "url_btn": "Fetch URL",
+        "url_preview": "Extracted content (editable before audit)",
+        "preview_exp": "Formatted preview (Markdown)",
         "char_count": "Characters",
         "start_btn": "Run full audit",
-        "spinner": "Running GEO audit & generating PDF...",
+        "spinner": "Running GEO audit & building export...",
         "err_key": "No `GEMINI_API_KEY` found. Please add it to `.streamlit/secrets.toml` or Streamlit Secrets.",
         "err_short": "Please enter at least 50 characters.",
         "err_long": "Text too long",
+        "err_url": "Failed to fetch URL",
         "metric_score": "GEO Score",
         "metric_spots": "Issues",
         "download_pdf": "📄 Download PDF",
+        "download_html": "🌐 Download HTML report (PDF fallback)",
+        "pdf_fallback_info": "WeasyPrint is unavailable in this environment – exporting HTML instead.",
         "tabs": ["Entities", "Passages", "Blocks", "Master Text"],
-        "master_label": "Optimized text",
+        "master_label": "Optimized text (raw Markdown)",
+        "master_raw_exp": "Raw Markdown to copy",
         "pdf_super": "Generative Engine Optimization (GEO) • Full Audit",
         "pdf_query": "Target Query",
         "pdf_focus": "Focus",
+        "pdf_format": "Input Format",
         "pdf_source": "Data Source",
         "pdf_date": "Generated on",
         "pdf_summary": "Executive Summary",
@@ -183,7 +289,7 @@ Style & quality rules:
 
 
 # ==============================================================================
-# 3. PYDANTIC-SCHEMAS (Structured Output)
+# 4. PYDANTIC-SCHEMAS (Structured Output)
 # ==============================================================================
 class GeoStelle(BaseModel):
     position_hinweis: str
@@ -219,10 +325,13 @@ class GeoAuditReport(BaseModel):
 
 
 # ==============================================================================
-# 4. HILFSFUNKTIONEN & PDF-EXPORT
+# 5. HILFSFUNKTIONEN & EXPORT (HTML / PDF)
 # ==============================================================================
 def bereinige_dateinamen(titel: str) -> str:
-    ersetzungen = {"ä": "ae", "ö": "oe", "ü": "ue", "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss"}
+    ersetzungen = {
+        "ä": "ae", "ö": "oe", "ü": "ue",
+        "Ä": "Ae", "Ö": "Oe", "Ü": "Ue", "ß": "ss",
+    }
     sauber = titel.strip()
     for alt, neu in ersetzungen.items():
         sauber = sauber.replace(alt, neu)
@@ -241,19 +350,25 @@ def ermittle_verfuegbares_modell(client: genai.Client, wunsch_modell: str) -> st
                 verfuegbar.append(kurz)
     if wunsch_modell in verfuegbar:
         return wunsch_modell
-    for bevorzugt in ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview", "gemini-2.5-flash"]:
+    for bevorzugt in [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash",
+    ]:
         if bevorzugt in verfuegbar:
             return bevorzugt
     return verfuegbar[0] if verfuegbar else wunsch_modell
 
 
-def erstelle_geo_pdf_bytes(
+def erstelle_report_html(
     report: GeoAuditReport,
     lang_code: str,
     ziel_suchanfrage: str,
     zusatz_fokus: str,
+    format_hinweis: str,
     source_label: str,
-) -> bytes:
+) -> str:
     t = UI_TEXT[lang_code]
     jetzt = datetime.now().strftime("%d.%m.%Y %H:%M")
     score = max(0, min(100, int(report.geo_score)))
@@ -316,7 +431,7 @@ def erstelle_geo_pdf_bytes(
         for b in report.fehlende_geo_bausteine
     )
 
-    full_html = f"""
+    return f"""
     <!DOCTYPE html>
     <html lang="{lang_code}">
     <head>
@@ -359,6 +474,7 @@ def erstelle_geo_pdf_bytes(
             <div class="meta">
                 <strong>{html.escape(t["pdf_query"])}:</strong> {html.escape(ziel_suchanfrage or t["default_query"])}<br>
                 <strong>{html.escape(t["pdf_focus"])}:</strong> {html.escape(zusatz_fokus or t["default_focus"])}<br>
+                <strong>{html.escape(t["pdf_format"])}:</strong> {html.escape(format_hinweis)}<br>
                 <strong>{html.escape(t["pdf_source"])}:</strong> {html.escape(source_label)}<br>
                 <strong>{html.escape(t["pdf_date"])}:</strong> {jetzt}
             </div>
@@ -375,11 +491,19 @@ def erstelle_geo_pdf_bytes(
     </body>
     </html>
     """
-    return HTML(string=full_html).write_pdf()
+
+
+def erstelle_geo_pdf_bytes(report_html: str) -> bytes | None:
+    if not WEASYPRINT_AVAILABLE or WeasyHTML is None:
+        return None
+    try:
+        return WeasyHTML(string=report_html).write_pdf()
+    except Exception:
+        return None
 
 
 # ==============================================================================
-# 5. STREAMLIT-UI & AUSFÜHRUNG
+# 6. STREAMLIT-UI & AUSFÜHRUNG
 # ==============================================================================
 with st.sidebar:
     st.header("Sprache / Language")
@@ -394,18 +518,65 @@ with st.sidebar:
 
     st.header(t["sidebar_header"])
     use_gh_playbook = st.checkbox(t["use_gh_label"], value=True)
-    modell_name = st.text_input(t["model_label"], value="gemini-3.5-flash-lite").replace("models/", "").strip()
+    modell_name = (
+        st.text_input(t["model_label"], value="gemini-3.5-flash-lite")
+        .replace("models/", "")
+        .strip()
+    )
     ziel_frage = st.text_input(t["query_label"])
     zusatz_fokus = st.text_input(t["focus_label"])
 
 st.title(t["title"])
 st.caption(t["caption"])
 
-rohtext = st.text_area(
-    t["text_label"],
-    height=280,
-    placeholder=t["text_placeholder"],
-)
+tab_txt, tab_file, tab_url = st.tabs(t["input_tabs"])
+
+rohtext = ""
+format_hinweis = "Markdown / Text"
+source_url = ""
+
+with tab_txt:
+    rohtext = st.text_area(
+        t["text_label"],
+        height=280,
+        placeholder=t["text_placeholder"],
+    )
+
+with tab_file:
+    uploaded = st.file_uploader(
+        t["upload_label"],
+        type=["md", "markdown", "html", "htm", "txt"],
+    )
+    if uploaded is not None:
+        rohtext, format_hinweis = extrahiere_text_aus_upload(uploaded)
+        st.caption(f"{uploaded.name} ({format_hinweis})")
+
+with tab_url:
+    url_input = st.text_input(t["url_label"], placeholder=t["url_placeholder"])
+    if st.button(t["url_btn"]):
+        try:
+            fetched_text, fetched_fmt = lade_text_von_url(url_input)
+            st.session_state["url_text"] = fetched_text
+            st.session_state["url_format"] = fetched_fmt
+            st.session_state["url_source"] = url_input.strip()
+        except Exception as exc:
+            st.error(f"{t['err_url']}: {exc}")
+
+    if st.session_state.get("url_text"):
+        source_url = st.session_state.get("url_source", "")
+        format_hinweis = st.session_state.get("url_format", "URL")
+        st.caption(source_url)
+        rohtext = st.text_area(
+            t["url_preview"],
+            value=st.session_state["url_text"],
+            height=220,
+            key="url_preview_area",
+        )
+        st.session_state["url_text"] = rohtext
+
+if rohtext.strip():
+    with st.expander(t["preview_exp"], expanded=False):
+        st.markdown(rohtext)
 
 col_btn, col_count = st.columns([2, 1])
 with col_count:
@@ -439,6 +610,8 @@ if start_clicked:
         client = genai.Client(api_key=api_key)
         user_prompt = f"""
         OUTPUT_LANGUAGE: {lang_choice}
+        INPUT_FORMAT: {format_hinweis}
+        SOURCE_URL: {source_url or "n/a"}
         TARGET_QUERY: {ziel_frage or t["default_query"]}
         FOCUS: {zusatz_fokus or t["default_focus"]}
 
@@ -476,30 +649,50 @@ if start_clicked:
                 raise
 
         report = response.parsed or GeoAuditReport.model_validate_json(response.text)
-        pdf_bytes = erstelle_geo_pdf_bytes(report, lang_code, ziel_frage, zusatz_fokus, source_label)
+        report_html = erstelle_report_html(
+            report, lang_code, ziel_frage, zusatz_fokus, format_hinweis, source_label
+        )
+        pdf_bytes = erstelle_geo_pdf_bytes(report_html)
+
         zeitstempel = datetime.now().strftime("%Y%m%d_%H%M")
-        dateiname = f"GEO_Audit_{lang_code.upper()}_{bereinige_dateinamen(report.dokument_titel)}_{zeitstempel}.pdf"
+        basis_name = f"GEO_Audit_{lang_code.upper()}_{bereinige_dateinamen(report.dokument_titel)}_{zeitstempel}"
 
         st.session_state["geo_report"] = report
+        st.session_state["geo_report_html"] = report_html
         st.session_state["geo_pdf_bytes"] = pdf_bytes
-        st.session_state["geo_pdf_name"] = dateiname
+        st.session_state["geo_export_base"] = basis_name
         st.session_state["geo_lang"] = lang_code
 
 if "geo_report" in st.session_state:
     report: GeoAuditReport = st.session_state["geo_report"]
     ui = UI_TEXT[st.session_state.get("geo_lang", lang_code)]
-    st.divider()
+    base_name = st.session_state.get("geo_export_base", "GEO_Audit")
+    pdf_bytes = st.session_state.get("geo_pdf_bytes")
+    report_html = st.session_state.get("geo_report_html", "")
 
+    st.divider()
     m1, m2, m3 = st.columns([1, 1, 2])
     m1.metric(ui["metric_score"], f"{report.geo_score}/100")
     m2.metric(ui["metric_spots"], len(report.optimierungs_stellen))
-    m3.download_button(
-        label=ui["download_pdf"],
-        data=st.session_state["geo_pdf_bytes"],
-        file_name=st.session_state["geo_pdf_name"],
-        mime="application/pdf",
-        use_container_width=True,
-    )
+
+    if pdf_bytes:
+        m3.download_button(
+            label=ui["download_pdf"],
+            data=pdf_bytes,
+            file_name=f"{base_name}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
+    else:
+        st.caption(ui["pdf_fallback_info"])
+        m3.download_button(
+            label=ui["download_html"],
+            data=report_html.encode("utf-8"),
+            file_name=f"{base_name}.html",
+            mime="text/html",
+            use_container_width=True,
+        )
+
     st.write(report.executive_summary)
 
     tab1, tab2, tab3, tab4 = st.tabs(ui["tabs"])
@@ -522,4 +715,10 @@ if "geo_report" in st.session_state:
                 st.write(b.warum_wichtig)
                 st.code(b.fertige_vorlage, language=None)
     with tab4:
-        st.text_area(ui["master_label"], value=report.komplett_optimierter_text, height=400)
+        st.markdown(report.komplett_optimierter_text)
+        with st.expander(ui["master_raw_exp"]):
+            st.text_area(
+                ui["master_label"],
+                value=report.komplett_optimierter_text,
+                height=350,
+            )
