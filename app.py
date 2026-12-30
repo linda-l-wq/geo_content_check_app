@@ -177,6 +177,7 @@ class _WebArticleExtractor(HTMLParser):
         "popup", "modal", "newsletter-signup", "sidebar",
         "comment-respond", "comments-area", "share-buttons", "social-share",
         "breadcrumb", "pagination", "site-footer", "site-header",
+        "toc", "table-of-contents", "accordion", "collapse", "toggle",
     )
     BLOCK_TAGS = {
         "h1", "h2", "h3", "h4", "h5", "h6",
@@ -273,10 +274,8 @@ class _WebArticleExtractor(HTMLParser):
 
     def get_clean_html(self) -> str:
         raw = "".join(self.out)
-        # Nur saubere, geschlossene Inline-Tags anfassen – keine verstümmelten Fragmente
         raw = re.sub(r"<(strong|em|code)>([ \t]+)", r"\2<\1>", raw)
         raw = re.sub(r"([ \t]+)</(strong|em|code)>", r"</\1>\2", raw)
-        # Kaputte Tag-Fragmente wie </ >strong oder < /em> entfernen
         raw = re.sub(r"</?\s*/?\s*(?:strong|em|code|p|h[1-6])\s*>", "", raw)
         raw = re.sub(r"<(p|h[1-6]|li|strong|em|code|blockquote)>\s*</\1>", "", raw)
         raw = re.sub(r"<(ul|ol|table|thead|tbody|tr)>\s*</\1>", "", raw)
@@ -940,13 +939,14 @@ Du bist ein präziser, fairer GEO- & Semantik-Auditor. Prüfe den übergebenen H
 
 STRIKTE ANTI-FEHLALARM-REGELN (ZWINGEND EINHALTEN):
 - KEIN KORREKTORAT / KEINE WHITESPACE- ODER HTML-SYNTAX-KRITIK: Bemängle keine angeblich fehlenden Leerzeichen, doppelten Leerzeichen, fehlenden Zeilenumbrüche, `<br>`/`<p>`-Umbrüche oder kaputten HTML-Tags aus dem Parser.
+- IGNORIERE UI-/SCRAPING-ARTEFAKTE: Isolierte Button- oder UI-Labels aus dem Scraping (z. B. „Toggle“, „Menü“, „Teilen“, „Kopieren“, „Drucken“, „Schließen“, „Mehr lesen“) sind KEIN Befund.
 - ERFINDE KEINE FEHLER: Wenn ein Satz oder Absatz bereits klar, präzise und gut strukturiert ist, gib KEINEN Befund dafür aus.
 - Melde ausschließlich echte semantische, inhaltliche oder strukturelle GEO-Hebel mit spürbarem Mehrwert für KI-Antwortsysteme.
 - Antworte ausschließlich auf DEUTSCH. Erfinde keine Statistiken oder Studien; nutze [Platzhalter].
 """,
         "merge_sys_prompt": """
 Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus allen Abschnitten gesammelten GEO-Befunde zu einem konsistenten Gesamtbericht zusammen.
-- Verwirf triviale Schein-Befunde über Leerzeichen, Zeilenumbrüche, HTML-Tags oder bloße Zeichensetzung konsequent.
+- Verwirf triviale Schein-Befunde über Leerzeichen, Zeilenumbrüche, HTML-Tags, UI-Labels („Toggle“, „Menü“, „Teilen“) oder bloße Zeichensetzung konsequent.
 - Behalte alle echten inhaltlichen, semantischen und strukturellen GEO-Befunde bei (exakte Duplikate zusammenführen).
 - Erstelle einen flüssigen, GEO-optimierten `komplett_optimierter_text` in sauberem Markdown auf DEUTSCH.
 - Nutze [Platzhalter] für fehlende Fakten/Quellen.
@@ -1024,13 +1024,14 @@ You are an accurate, fair GEO & semantic auditor. Audit the provided HTML sectio
 
 STRICT ANTI-FALSE-POSITIVE RULES (MANDATORY):
 - NO WHITESPACE OR HTML-SYNTAX NITPICKING: Do not report alleged missing spaces, extra spaces, missing line breaks, `<br>`/`<p>` artifacts, or broken parser HTML tags.
+- IGNORE UI/SCRAPING ARTIFACTS: Isolated button or UI labels from scraping (e.g. "Toggle", "Menu", "Share", "Copy", "Print", "Close", "Read more") are NOT findings.
 - DO NOT INVENT ERRORS: If a passage is already clear, precise, and well-structured, return NO finding for it.
 - Only report genuine semantic, factual, or structural GEO improvements that meaningfully aid AI answer engines.
 - Output strictly in ENGLISH. Do not fabricate statistics or studies; use [brackets].
 """,
         "merge_sys_prompt": """
 You are a managing editor for Generative Engine Optimization (GEO). Merge all section-level GEO findings into one consistent audit report.
-- Strictly discard any trivial findings complaining about spaces, line breaks, HTML tags, or minor punctuation.
+- Strictly discard any trivial findings complaining about spaces, line breaks, HTML tags, UI labels ("Toggle", "Menu", "Share"), or minor punctuation.
 - Retain all genuine semantic, factual, and structural GEO findings (deduplicating exact repeats).
 - Produce a fluent, GEO-optimized `komplett_optimierter_text` in clean Markdown in ENGLISH.
 - Use [brackets] for missing facts/sources.
@@ -1092,13 +1093,19 @@ HTML_NOISE_RE = re.compile(
     r"(syntaxfehler im html|html-tag|kaputtes tag|</\s*>|strongfehlt|unvollständiges tag)",
     re.I,
 )
+UI_ARTIFACT_RE = re.compile(
+    r"^\s*(toggle|menu|menü|share|teilen|copy|kopieren|print|drucken|close|schließen|read more|mehr lesen)\s*$",
+    re.I,
+)
 ENTITY_STOPWORDS = {
     "du", "ihr", "wir", "ich", "sie", "er", "es", "das heißt", "das heisst", "unser bisheriges system",
 }
 
 
 def ist_fehlalarm(stelle: GeoStelle) -> bool:
-    """Sicherheitsnetz: Filtert Leerzeichen-, Umbruch- und HTML-Tag-Scheinbefunde heraus."""
+    """Sicherheitsnetz: Filtert Leerzeichen-, Umbruch-, HTML-Tag- und UI-Scheinbefunde heraus."""
+    if UI_ARTIFACT_RE.match((stelle.original_zitat or "").strip()):
+        return True
     kombi = f"{stelle.original_zitat} {stelle.warum_problematisch} {stelle.wie_optimieren}"
     return bool(FALSE_POSITIVE_PATTERNS.search(kombi) or HTML_NOISE_RE.search(kombi))
 
@@ -1127,7 +1134,7 @@ def merge_chunk_findings(chunk_results: List[ChunkAuditFindings]) -> ChunkAuditF
     for res in chunk_results:
         for e in res.entitaeten_semantik_check:
             k = norm_key(e.entitaet_oder_begriff)
-            if k and k not in ENTITY_STOPWORDS and k not in entities_map:
+            if k and k not in ENTITY_STOPWORDS and not UI_ARTIFACT_RE.match(e.entitaet_oder_begriff.strip()) and k not in entities_map:
                 entities_map[k] = e
         for s in res.optimierungs_stellen:
             if ist_fehlalarm(s):
