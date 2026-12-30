@@ -23,4 +23,23 @@ Der Aufbau lief in mehreren praktischen Schritten, immer getrieben von echten Te
 - **7 GEO-Kriterien:** Entitäten- & Semantik-Klarheit, Direct-Answer-Snippets, Fakten-/Zahlendichte, E-E-A-T, Chunk-Autonomie, Substanz statt Werbefloskeln und semantische HTML-Gliederung.
 - **4 Ergebnis-Tabs:** Entitäten, Textstellen, Bausteine und Master-Text (HTML & Markdown) inkl. Ausbau-Button.
 - **Export:** PDF-Download (wenn WeasyPrint verfügbar ist) oder HTML-Report als Fallback.
+## Features im Überblick
+
+- **Mehrsprachigkeit (DE / EN):** Über die Sidebar lässt sich die gesamte Oberfläche, Prompt-Steuerung und Report-Ausgabe zwischen Deutsch und Englisch umschalten.
+- **Eingabequellen & Auto-HTML:**
+  - **Text / Copy & Paste:** Ein Rich-Paste-Editor wandelt eingefügte Texte und Formatierungen verlustfrei in sauberes HTML um (inkl. Toolbar für Fett, Kursiv, H2/H3, Listen und Leeren) und bietet ein editierbares HTML-Feld.
+  - **URL laden:** Lädt Webseiten inkl. Encoding- und Kompressionsbehandlung (`gzip`/`deflate`), extrahiert den Hauptartikel über `_WebArticleExtractor` und erlaubt Nachbearbeiten vor dem Audit.
+- **Chunk-basierte Prüfung & Exhaustive-Modus:** Längere Inhalte (bis 30.000 Zeichen) werden an Block-Tags in Chunks zerlegt. Mit **„Exhaustive Chunk-Prüfung“** prüft die App jeden Abschnitt einzeln (gründlicher, mehr API-Calls); deaktiviert läuft der Inhalt gebündelt (schneller, spart Quota).
+- **7 GEO- & Semantik-Kriterien:** Bewertet werden Entitäten- und Semantik-Klarheit, Direct-Answer-Snippets, Fakten-/Zahlendichte, E-E-A-T & Quellennähe, Chunk-Autonomie, Substanz statt Werbefloskeln sowie semantische HTML-Gliederung.
+- **Stil & Schwerpunkt sowie Ziel-Suchanfrage:** Optionale Steuerfelder in der Sidebar, die Tonalität, Fokus und Keyword an Chunk-Audit, Merge und Master-Ausbau übergeben.
+- **GitHub-Playbook / Lokale Guides:** Kann redaktionelle Schreib-Playbooks aus GitHub oder lokal (`knowledge/`) als Referenz in die Prüfung einbinden.
+- **Anti-Fehlalarm- & No-Action-Filter:** Filtert Whitespace-/HTML-Parser-Kritik, UI-Artefakte (wie `Toggle`, `Menü`, `Teilen`), Stoppwörter sowie Einträge ohne Handlungsbedarf (z. B. „Klar“, „Keine Änderung erforderlich“) heraus und dedupliziert Befunde.
+- **Strukturierte Auswertung (4 Tabs):**
+  - **Entitäten:** Zeigt semantische Prüfungen und Präzisierungen für relevante Entitäten.
+  - **Textstellen:** Listet konkrete Stellen mit Priorität, Kategorie, Zitat, Begründung und Formulierungsvorschlag.
+  - **Bausteine:** Schlägt fehlende GEO-Elemente inklusive fertiger Vorlagen vor.
+  - **Master-Text (HTML & Markdown):** Zeigt den optimierten Entwurf als Vorschau sowie als kopierbares HTML und Markdown.
+- **Master-Text ausbauen (Batch-Volltext):** Baut den Master-Text im 4. Tab gebündelt aus den gespeicherten Chunks im journalistischen Stil mit Übergängen aus – statt bei einer Kurzfassung zu bleiben – und aktualisiert den Report im `session_state`.
+- **Modell-Fallback & Retry-Logik:** Fängt temporäre Serverfehler und Rate-Limits ab und weicht bei Bedarf auf hinterlegte Flash-Textmodelle aus.
+- **PDF- & HTML-Export:** Erzeugt einen formatierten Report mit GEO-Score und exportiert als PDF (sofern WeasyPrint verfügbar ist) oder sonst als HTML-Fallback.
 
