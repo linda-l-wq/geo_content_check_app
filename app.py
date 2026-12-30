@@ -1,6 +1,7 @@
 import html
 import os
 import re
+import time
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -10,7 +11,7 @@ from urllib.parse import urlparse
 import streamlit as st
 import streamlit.components.v1 as components
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 from pydantic import BaseModel, Field
 from streamlit.errors import StreamlitSecretNotFoundError
 
@@ -334,6 +335,7 @@ UI_TEXT = {
         "err_short": "Bitte mindestens 50 Zeichen eingeben.",
         "err_long": "Text zu lang",
         "err_url": "URL konnte nicht geladen werden",
+        "err_server": "Gemini-Serverfehler (5xx) nach Retries. Bitte kurz warten oder ein anderes Modell (z. B. `gemini-2.5-flash`) wählen.",
         "metric_score": "GEO-Score",
         "metric_spots": "Befunde (gesamt)",
         "metric_chunks": "Geprüfte Chunks",
@@ -419,6 +421,7 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "err_short": "Please enter at least 50 characters.",
         "err_long": "Text too long",
         "err_url": "Failed to fetch URL",
+        "err_server": "Gemini server error (5xx) after retries. Please wait a moment or choose another model (e.g., `gemini-2.5-flash`).",
         "metric_score": "GEO Score",
         "metric_spots": "Total findings",
         "metric_chunks": "Chunks audited",
@@ -500,18 +503,18 @@ class FehlenderBaustein(BaseModel):
 
 
 class ChunkAuditFindings(BaseModel):
-    entitaeten_semantik_check: List[EntitaetenSemantikBefund]
-    optimierungs_stellen: List[GeoStelle]
-    fehlende_geo_bausteine: List[FehlenderBaustein]
+    entitaeten_semantik_check: List[EntitaetenSemantikBefund] = Field(default_factory=list)
+    optimierungs_stellen: List[GeoStelle] = Field(default_factory=list)
+    fehlende_geo_bausteine: List[FehlenderBaustein] = Field(default_factory=list)
 
 
 class GeoAuditReport(BaseModel):
     dokument_titel: str
     geo_score: int = Field(ge=0, le=100)
     executive_summary: str
-    entitaeten_semantik_check: List[EntitaetenSemantikBefund]
-    optimierungs_stellen: List[GeoStelle]
-    fehlende_geo_bausteine: List[FehlenderBaustein]
+    entitaeten_semantik_check: List[EntitaetenSemantikBefund] = Field(default_factory=list)
+    optimierungs_stellen: List[GeoStelle] = Field(default_factory=list)
+    fehlende_geo_bausteine: List[FehlenderBaustein] = Field(default_factory=list)
     komplett_optimierter_text: str
 
 
@@ -560,58 +563,89 @@ def merge_chunk_findings(chunk_results: List[ChunkAuditFindings]) -> ChunkAuditF
     )
 
 
+def _list_fallback_models(client: genai.Client, current_model: str) -> List[str]:
+    candidates = [
+        "gemini-2.5-flash",
+        "gemini-3-flash-preview",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    available = []
+    try:
+        for m in client.models.list():
+            name = getattr(m, "name", "")
+            actions = getattr(m, "supported_actions", []) or []
+            if "generateContent" in actions and "gemini" in name.lower():
+                kurz = name.replace("models/", "")
+                if not any(x in kurz for x in ("tts", "image", "embedding", "robotics", "computer-use")):
+                    available.append(kurz)
+    except Exception:
+        pass
+
+    ordered = [c for c in candidates if c != current_model and (not available or c in available)]
+    for m in available:
+        if m != current_model and m not in ordered:
+            ordered.append(m)
+    return ordered
+
+
+def parse_structured_response(resp, schema):
+    if resp.parsed is not None:
+        return resp.parsed
+    raw = (resp.text or "").strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.S).strip()
+    return schema.model_validate_json(raw)
+
+
 def call_gemini_structured(
     client: genai.Client,
     model_name: str,
     system_instruction: str,
     user_prompt: str,
     schema,
-    max_tokens: int = 32768,
+    max_tokens: int = 16384,
 ):
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        response_mime_type="application/json",
-        response_schema=schema,
-        temperature=0.1,
-        max_output_tokens=max_tokens,
-    )
-    try:
-        return client.models.generate_content(
-            model=model_name, contents=user_prompt, config=config
-        )
-    except Exception as err:
-        err_str = str(err).lower()
-        if "max_output_tokens" in err_str or "token" in err_str:
-            fallback_cfg = types.GenerateContentConfig(
+    models_to_try = [model_name] + _list_fallback_models(client, model_name)
+    last_server_error = None
+
+    for idx_m, active_model in enumerate(models_to_try):
+        token_budgets = [max_tokens] if idx_m == 0 else [8192]
+        if max_tokens > 8192 and idx_m == 0:
+            token_budgets.append(8192)
+
+        for budget in token_budgets:
+            config = types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 response_mime_type="application/json",
                 response_schema=schema,
                 temperature=0.1,
-                max_output_tokens=16384,
+                max_output_tokens=budget,
             )
-            return client.models.generate_content(
-                model=model_name, contents=user_prompt, config=fallback_cfg
-            )
-        if any(k in err_str for k in ("404", "not_found", "not found", "not supported")):
-            verfuegbar = []
-            for m in client.models.list():
-                name = getattr(m, "name", "")
-                aktionen = getattr(m, "supported_actions", []) or []
-                if "generateContent" in aktionen and "gemini" in name.lower():
-                    kurz = name.replace("models/", "")
-                    if not any(x in kurz for x in ("tts", "image", "embedding", "robotics", "computer-use")):
-                        verfuegbar.append(kurz)
-            for bevorzugt in [
-                "gemini-3.5-flash-lite",
-                "gemini-3.5-flash",
-                "gemini-3-flash-preview",
-                "gemini-2.5-flash",
-            ]:
-                if bevorzugt in verfuegbar:
+            for attempt in range(3):
+                try:
                     return client.models.generate_content(
-                        model=bevorzugt, contents=user_prompt, config=config
+                        model=active_model, contents=user_prompt, config=config
                     )
-        raise
+                except errors.ServerError as err:
+                    last_server_error = err
+                    if attempt < 2:
+                        time.sleep(1.5 * (2**attempt))
+                        continue
+                except errors.ClientError as err:
+                    err_str = str(err).lower()
+                    if any(k in err_str for k in ("404", "not_found", "not found", "not supported")):
+                        break
+                    raise
+                except Exception as err:
+                    err_str = str(err).lower()
+                    if "max_output_tokens" in err_str or "token" in err_str:
+                        break
+                    raise
+
+    if last_server_error is not None:
+        raise last_server_error
+    raise RuntimeError("Gemini request failed without a specific error.")
 
 
 def erstelle_report_html(
@@ -889,59 +923,66 @@ if start_clicked:
     chunk_results: List[ChunkAuditFindings] = []
     progress = st.progress(0.0)
 
-    for idx, chunk in enumerate(chunks, start=1):
-        progress.progress(
-            (idx - 1) / (len(chunks) + 1),
-            text=t["spinner_chunk"].format(idx=idx, total=len(chunks)),
-        )
-        chunk_prompt = f"""
-        SECTION: {idx} of {len(chunks)}
+    try:
+        for idx, chunk in enumerate(chunks, start=1):
+            progress.progress(
+                (idx - 1) / (len(chunks) + 1),
+                text=t["spinner_chunk"].format(idx=idx, total=len(chunks)),
+            )
+            chunk_prompt = f"""
+            SECTION: {idx} of {len(chunks)}
+            OUTPUT_LANGUAGE: {lang_choice}
+            INPUT_FORMAT: {format_hinweis}
+            SOURCE_URL: {source_url or "n/a"}
+            TARGET_QUERY: {ziel_frage or t["default_query"]}
+            FOCUS: {zusatz_fokus or t["default_focus"]}
+
+            SECTION_TEXT:
+            ---
+            {chunk}
+            ---
+            """
+            resp = call_gemini_structured(
+                client=client,
+                model_name=modell_name,
+                system_instruction=chunk_sys_prompt,
+                user_prompt=chunk_prompt,
+                schema=ChunkAuditFindings,
+                max_tokens=16384,
+            )
+            parsed = parse_structured_response(resp, ChunkAuditFindings)
+            chunk_results.append(parsed)
+
+        progress.progress(len(chunks) / (len(chunks) + 1), text=t["spinner_merge"])
+        merged = merge_chunk_findings(chunk_results)
+
+        merge_prompt = f"""
         OUTPUT_LANGUAGE: {lang_choice}
-        INPUT_FORMAT: {format_hinweis}
-        SOURCE_URL: {source_url or "n/a"}
         TARGET_QUERY: {ziel_frage or t["default_query"]}
         FOCUS: {zusatz_fokus or t["default_focus"]}
+        CHUNKS_AUDITED: {len(chunks)}
 
-        SECTION_TEXT:
+        MERGED_ENTITIES_JSON:
+        {merged.model_dump_json()}
+
+        ORIGINAL_TEXT:
         ---
-        {chunk}
+        {rohtext[:MAX_ZEICHEN]}
         ---
         """
-        resp = call_gemini_structured(
+        merge_resp = call_gemini_structured(
             client=client,
             model_name=modell_name,
-            system_instruction=chunk_sys_prompt,
-            user_prompt=chunk_prompt,
-            schema=ChunkAuditFindings,
+            system_instruction=t["merge_sys_prompt"],
+            user_prompt=merge_prompt,
+            schema=GeoAuditReport,
+            max_tokens=16384,
         )
-        parsed = resp.parsed or ChunkAuditFindings.model_validate_json(resp.text)
-        chunk_results.append(parsed)
-
-    progress.progress(len(chunks) / (len(chunks) + 1), text=t["spinner_merge"])
-    merged = merge_chunk_findings(chunk_results)
-
-    merge_prompt = f"""
-    OUTPUT_LANGUAGE: {lang_choice}
-    TARGET_QUERY: {ziel_frage or t["default_query"]}
-    FOCUS: {zusatz_fokus or t["default_focus"]}
-    CHUNKS_AUDITED: {len(chunks)}
-
-    MERGED_ENTITIES_JSON:
-    {merged.model_dump_json()}
-
-    ORIGINAL_TEXT:
-    ---
-    {rohtext[:MAX_ZEICHEN]}
-    ---
-    """
-    merge_resp = call_gemini_structured(
-        client=client,
-        model_name=modell_name,
-        system_instruction=t["merge_sys_prompt"],
-        user_prompt=merge_prompt,
-        schema=GeoAuditReport,
-    )
-    report = merge_resp.parsed or GeoAuditReport.model_validate_json(merge_resp.text)
+        report = parse_structured_response(merge_resp, GeoAuditReport)
+    except errors.ServerError:
+        progress.empty()
+        st.error(t["err_server"])
+        st.stop()
 
     merged_final = merge_chunk_findings([
         ChunkAuditFindings(
