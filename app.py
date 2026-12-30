@@ -1,10 +1,13 @@
+import gzip
 import html
 import os
 import re
 import time
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import List, Literal
 from urllib.parse import urlparse
@@ -131,7 +134,7 @@ def load_github_playbook(lang_code: str, token: str = "") -> tuple[str, str]:
 
 
 # ==============================================================================
-# 2. VERLUSTFREIE TEXT -> AUTO-HTML KONVERTIERUNG & CHUNKING
+# 2. ROBUSTE HTML-/WEBSEITEN-EXTRAKTION & AUTO-HTML KONVERTIERUNG
 # ==============================================================================
 def ist_html_inhalt(payload: str) -> bool:
     stripped = payload.strip()
@@ -158,74 +161,185 @@ def _inline_format_zu_html(text: str) -> str:
     return esc
 
 
-def bereinige_html(raw_html: str) -> str:
+class _WebArticleExtractor(HTMLParser):
     """
-    Bereinigt HTML aus Word/Google Docs/Webseiten, ohne Leerzeichen an Inline-Tags
-    oder Zeilenumbrüche zwischen Blöcken zu verschlucken.
+    DOM-Tiefen-basierter HTML-Extraktor für echte Webseiten (WordPress, Magazine, CMS).
+    Verhindert den Regex-Bug bei verschachtelten <article>/<header>/<div>-Tags und
+    erhält Leerzeichen um Inline-Tags verlustfrei.
     """
-    cleaned = normalisiere_unicode_whitespace(raw_html)
-    cleaned = re.sub(r"&nbsp;", " ", cleaned, flags=re.I)
-    cleaned = re.sub(
-        r"<(script|style|noscript|svg|nav|footer|header|aside|meta|link)[^>]*>.*?</\1>",
-        "",
-        cleaned,
-        flags=re.S | re.I,
-    )
-    cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.S)
 
-    # Führende/nachfolgende Leerzeichen aus Inline-Tags nach außen schieben
-    cleaned = re.sub(
-        r"<(strong|b|em|i|span|a|code)(\s[^>]*)?>(\s+)",
-        r"\3<\1>",
-        cleaned,
-        flags=re.I,
+    SKIP_TAGS = {
+        "script", "style", "noscript", "svg", "nav", "footer", "aside",
+        "form", "button", "iframe", "canvas", "select", "option", "head",
+    }
+    NOISE_CLASS_KEYWORDS = (
+        "cookie", "consent", "gdpr", "banner", "popup", "modal", "newsletter",
+        "sidebar", "widget", "comment", "comments", "respond", "share", "social",
+        "breadcrumb", "pagination", "menu", "navbar", "navigation", "related-posts",
+        "wp-block-navigation", "site-footer", "site-header",
     )
-    cleaned = re.sub(
-        r"(\s+)</(strong|b|em|i|span|a|code)>",
-        r"</\2>\1",
-        cleaned,
-        flags=re.I,
-    )
-
-    block_tags = {
+    BLOCK_TAGS = {
         "h1", "h2", "h3", "h4", "h5", "h6",
         "p", "ul", "ol", "li", "blockquote", "pre",
         "table", "thead", "tbody", "tr", "th", "td",
     }
-    inline_tags = {"strong", "em", "code", "br"}
-    unknown_block_wrappers = {
-        "div", "section", "article", "main", "figure", "figcaption", "dd", "dt", "dl",
+    INLINE_TAGS = {"strong", "em", "code"}
+    VOID_TAGS = {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr",
     }
 
-    def _clean_tag(match: re.Match) -> str:
-        slash = match.group(1)
-        tag = match.group(2).lower()
-        if tag == "b":
-            tag = "strong"
-        elif tag == "i":
-            tag = "em"
+    def __init__(self, only_main: bool = False):
+        super().__init__(convert_charrefs=True)
+        self.only_main = only_main
+        self.skip_depth = 0
+        self.main_depth = 0
+        self.found_main = False
+        self.out: List[str] = []
 
-        if tag == "br":
-            return "<br>\n"
-        if tag in unknown_block_wrappers:
-            return "\n</p>\n<p>" if slash else "<p>"
-        if tag in block_tags:
-            if slash:
-                return f"</{tag}>\n"
-            return f"<{tag}>"
-        if tag in inline_tags:
-            return f"<{slash}{tag}>"
-        return ""
+    def _is_noise_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
+        if tag in {"html", "body", "main", "article"}:
+            return False
+        attr_map = {k.lower(): (v or "").lower() for k, v in attrs}
+        role = attr_map.get("role", "")
+        if role in {"navigation", "banner", "contentinfo", "complementary", "dialog"}:
+            return True
+        ident = f"{attr_map.get('id', '')} {attr_map.get('class', '')}"
+        # Seiten-Header überspringen, aber Artikel-Header mit <h1> behalten
+        if tag == "header" and any(k in ident for k in ("site-header", "masthead", "navbar", "top-bar", "menu")):
+            return True
+        return any(kw in ident for kw in self.NOISE_CLASS_KEYWORDS)
 
-    cleaned = re.sub(r"<\s*(/?)\s*([a-zA-Z0-9]+)(?:\s[^>]*)?>", _clean_tag, cleaned)
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self.VOID_TAGS:
+            if t == "br" and self.skip_depth == 0 and (not self.only_main or self.main_depth > 0):
+                self.out.append("<br>\n")
+            return
 
-    cleaned = re.sub(r"<p>\s*<(h[1-6]|ul|ol|table|blockquote|pre|p)>", r"<\1>", cleaned, flags=re.I)
-    cleaned = re.sub(r"</(h[1-6]|ul|ol|table|blockquote|pre|p)>\s*</p>", r"</\1>\n", cleaned, flags=re.I)
-    cleaned = re.sub(r"<p>\s*(?:<br>\s*)*</p>", "", cleaned, flags=re.I)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
-    cleaned = re.sub(r" *\n *", "\n", cleaned)
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
-    return cleaned
+        if self.skip_depth > 0:
+            self.skip_depth += 1
+            return
+
+        if t in self.SKIP_TAGS or self._is_noise_attrs(t, attrs):
+            self.skip_depth = 1
+            return
+
+        if t in {"main", "article"}:
+            self.main_depth += 1
+            self.found_main = True
+
+        if self.only_main and self.main_depth == 0:
+            return
+
+        mapped = "strong" if t == "b" else ("em" if t == "i" else t)
+        if mapped in self.BLOCK_TAGS:
+            self.out.append(f"\n<{mapped}>")
+        elif mapped in self.INLINE_TAGS:
+            self.out.append(f"<{mapped}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self.VOID_TAGS:
+            return
+
+        if self.skip_depth > 0:
+            self.skip_depth -= 1
+            return
+
+        was_in_main = self.main_depth > 0
+        if t in {"main", "article"} and self.main_depth > 0:
+            self.main_depth -= 1
+
+        if self.only_main and not was_in_main:
+            return
+
+        mapped = "strong" if t == "b" else ("em" if t == "i" else t)
+        if mapped in self.BLOCK_TAGS:
+            self.out.append(f"</{mapped}>\n")
+        elif mapped in self.INLINE_TAGS:
+            self.out.append(f"</{mapped}>")
+        elif t in {"div", "section"}:
+            self.out.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            return
+        if self.only_main and self.main_depth == 0:
+            return
+        cleaned = normalisiere_unicode_whitespace(data)
+        cleaned = re.sub(r"[ \t\r\n]+", " ", cleaned)
+        if cleaned:
+            self.out.append(html.escape(cleaned))
+
+    def get_clean_html(self) -> str:
+        raw = "".join(self.out)
+        # Leerzeichen aus Inline-Tags sauber nach außen schieben
+        raw = re.sub(r"<(strong|em|code)>(\s+)", r"\2<\1>", raw)
+        raw = re.sub(r"(\s+)</(strong|em|code)>", r"</\1>\2", raw)
+        # Leere Tags entfernen
+        raw = re.sub(r"<(p|h[1-6]|li|strong|em|code|blockquote)>\s*</\1>", "", raw)
+        raw = re.sub(r"<(ul|ol|table|thead|tbody|tr)>\s*</\1>", "", raw)
+        raw = re.sub(r"[ \t]{2,}", " ", raw)
+        raw = re.sub(r" *\n *", "\n", raw)
+        raw = re.sub(r"\n{3,}", "\n\n", raw).strip()
+        return raw
+
+
+def extrahiere_sauberes_html_aus_webseite(raw_html: str) -> str:
+    """
+    Versucht zuerst gezielt <main>/<article> zu extrahieren. Falls die Seite keine
+    solchen Tags nutzt (oder dort kaum Text liegt), fällt sie automatisch auf den
+    gesamten bereinigten Body zurück.
+    """
+    p_main = _WebArticleExtractor(only_main=True)
+    try:
+        p_main.feed(raw_html)
+        p_main.close()
+    except Exception:
+        pass
+    main_html = p_main.get_clean_html()
+
+    # Wenn im <main>/<article> genug echter Text steckt, nehmen wir ihn
+    text_only_main = re.sub(r"<[^>]+>", " ", main_html).strip()
+    if len(text_only_main) >= 200:
+        return main_html
+
+    # Fallback: Gesamte Seite ohne Nav/Footer/Cookie-Banner parsen
+    p_all = _WebArticleExtractor(only_main=False)
+    try:
+        p_all.feed(raw_html)
+        p_all.close()
+    except Exception:
+        pass
+    full_html = p_all.get_clean_html()
+    if full_html:
+        # Falls reiner Text ohne <p> übrig blieb, in Absätze fassen
+        if not ist_html_inhalt(full_html):
+            return konvertiere_text_zu_html(html.unescape(full_html))
+        return full_html
+    return main_html
+
+
+def bereinige_html(raw_html: str) -> str:
+    """Bereinigt kopiertes HTML (Word/Docs/Web) oder ganze HTML-Dokumente verlustfrei."""
+    if re.search(r"<(html|body|main|article|head)\b", raw_html, flags=re.I):
+        extracted = extrahiere_sauberes_html_aus_webseite(raw_html)
+        if extracted.strip():
+            return extracted
+
+    parser = _WebArticleExtractor(only_main=False)
+    try:
+        parser.feed(raw_html)
+        parser.close()
+        res = parser.get_clean_html()
+        if res:
+            if not ist_html_inhalt(res):
+                return f"<p>{res}</p>"
+            return res
+    except Exception:
+        pass
+    return raw_html.strip()
 
 
 def konvertiere_text_zu_html(raw_text: str) -> str:
@@ -300,7 +414,9 @@ def konvertiere_text_zu_html(raw_text: str) -> str:
 
 def html_zu_strukturiertem_text(raw_html: str) -> str:
     """Wandelt HTML in lesbares Markdown für Vorschau & Zeichenzählung um."""
-    cleaned = bereinige_html(raw_html)
+    cleaned = raw_html.strip()
+    if not cleaned:
+        return ""
 
     def _strip_inline_preserve_spaces(fragment: str) -> str:
         s = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
@@ -680,16 +796,25 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
 def extrahiere_text_aus_upload(uploaded_file) -> tuple[str, str, str]:
     raw = uploaded_file.getvalue().decode("utf-8", errors="replace")
     suffix = Path(uploaded_file.name).suffix.lower()
+    if suffix in {".html", ".htm"} or ist_html_inhalt(raw):
+        html_version = extrahiere_sauberes_html_aus_webseite(raw)
+        strukturiert = html_zu_strukturiertem_text(html_version)
+        return strukturiert, html_version, "Datei (HTML)"
     html_version = konvertiere_text_zu_html(raw)
     strukturiert = html_zu_strukturiertem_text(html_version)
-    if suffix in {".html", ".htm"} or ist_html_inhalt(raw):
-        return strukturiert, html_version, "Datei (HTML)"
     return strukturiert, html_version, f"Datei ({suffix.lstrip('.') or 'Text'} → HTML)"
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def lade_text_von_url(url: str) -> tuple[str, str]:
+    """
+    Lädt eine Webseite mit realistischen Browser-Headern (inkl. gzip/deflate-Support
+    & Encoding-Erkennung) und extrahiert den Artikeltext sauber als HTML.
+    """
     cleaned_url = url.strip()
+    if cleaned_url and not cleaned_url.startswith(("http://", "https://")):
+        cleaned_url = "https://" + cleaned_url
+
     parsed = urlparse(cleaned_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError("Bitte eine gültige http:// oder https:// URL eingeben.")
@@ -697,19 +822,51 @@ def lade_text_von_url(url: str) -> tuple[str, str]:
     req = urllib.request.Request(
         cleaned_url,
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; GEO-Auditor/1.0)",
-            "Accept": "text/html,text/plain,text/markdown;q=0.9,*/*;q=0.8",
+            "User-Agent": (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/plain;q=0.8,*/*;q=0.7",
+            "Accept-Language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Accept-Encoding": "gzip, deflate",
+            "Cache-Control": "no-cache",
         },
     )
-    with urllib.request.urlopen(req, timeout=12) as resp:
+    with urllib.request.urlopen(req, timeout=15) as resp:
         content_type = (resp.headers.get("Content-Type") or "").lower()
-        raw = resp.read().decode("utf-8", errors="replace")
+        content_encoding = (resp.headers.get("Content-Encoding") or "").lower()
+        raw_bytes = resp.read()
 
-    if "html" in content_type or ist_html_inhalt(raw[:2000]):
-        main_match = re.search(r"<(main|article)[^>]*>(.*?)</\1>", raw, flags=re.S | re.I)
-        relevant_html = main_match.group(2) if main_match else raw
-        return bereinige_html(relevant_html), "URL (HTML extrahiert)"
-    return konvertiere_text_zu_html(raw.strip()), "URL (Text → HTML)"
+    if "gzip" in content_encoding:
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except Exception:
+            pass
+    elif "deflate" in content_encoding:
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except Exception:
+            try:
+                raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+            except Exception:
+                pass
+
+    charset_match = re.search(r"charset=([\w-]+)", content_type)
+    encoding = charset_match.group(1) if charset_match else "utf-8"
+    try:
+        raw = raw_bytes.decode(encoding, errors="replace")
+    except LookupError:
+        raw = raw_bytes.decode("utf-8", errors="replace")
+
+    if "html" in content_type or ist_html_inhalt(raw[:4000]):
+        extracted_html = extrahiere_sauberes_html_aus_webseite(raw)
+        if not extracted_html.strip():
+            raise ValueError(
+                "Die Seite konnte geladen werden, enthält aber keinen statisch auslesbaren Artikeltext (evtl. reines JavaScript-Rendering)."
+            )
+        return extracted_html[:MAX_ZEICHEN], "URL (HTML extrahiert)"
+    return konvertiere_text_zu_html(raw.strip())[:MAX_ZEICHEN], "URL (Text → HTML)"
 
 
 # ==============================================================================
@@ -734,8 +891,9 @@ UI_TEXT = {
         "upload_label": "Datei laden (.md, .html, .txt)",
         "url_label": "Seiten-URL",
         "url_placeholder": "https://beispiel.de/artikel",
-        "url_btn": "URL laden & in HTML umwandeln",
-        "url_preview": "Extrahiertes HTML (vor dem Audit prüfbar)",
+        "url_btn": "URL laden & Vorschau anzeigen",
+        "url_auto_fetch": "Lade Seiteninhalt automatisch von URL...",
+        "url_preview": "Extrahiertes HTML der URL (vor dem Audit editierbar)",
         "preview_exp": "Gerenderte Vorschau (wie der Text geprüft wird)",
         "char_count": "Prüf-Zeichen",
         "start_btn": "Vollständiges Audit starten",
@@ -818,8 +976,9 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "upload_label": "Upload file (.md, .html, .txt)",
         "url_label": "Page URL",
         "url_placeholder": "https://example.com/article",
-        "url_btn": "Fetch URL & convert to HTML",
-        "url_preview": "Extracted HTML (editable before audit)",
+        "url_btn": "Fetch URL & preview",
+        "url_auto_fetch": "Automatically fetching page content from URL...",
+        "url_preview": "Extracted HTML from URL (editable before audit)",
         "preview_exp": "Rendered preview (how the text is audited)",
         "char_count": "Audit characters",
         "start_btn": "Run exhaustive audit",
@@ -1057,14 +1216,12 @@ def call_gemini_structured(
                 err_str = str(err).lower()
                 status_code = getattr(err, "code", None)
 
-                # Modell existiert nicht oder unterstützt kein JSON-Schema -> sofort nächstes Modell
                 if status_code == 404 or any(
                     k in err_str
                     for k in ("404", "not_found", "not found", "not supported", "invalid argument")
                 ):
                     break
 
-                # 429 Quota / Rate-Limit -> auf nächstes verfügbares Flash-Modell ausweichen
                 if status_code == 429 or "429" in err_str or "resource_exhausted" in err_str:
                     if (
                         "limit: 0" in err_str
@@ -1274,6 +1431,7 @@ rohtext = ""
 html_payload = ""
 format_hinweis = "Auto-HTML"
 source_url = ""
+url_input = ""
 
 if input_source == t["input_sources"][0]:
     raw_input = rich_paste_auto_html_editor(t)
@@ -1293,23 +1451,30 @@ elif input_source == t["input_sources"][1]:
         st.code(html_payload, language="html")
 
 else:
-    url_input = st.text_input(t["url_label"], placeholder=t["url_placeholder"])
-    if st.button(t["url_btn"]):
-        try:
-            fetched_html, fetched_fmt = lade_text_von_url(url_input)
-            st.session_state["url_html"] = fetched_html
-            st.session_state["url_format"] = fetched_fmt
-            st.session_state["url_source"] = url_input.strip()
-        except Exception as exc:
-            st.error(f"{t['err_url']}: {exc}")
+    url_input = st.text_input(t["url_label"], placeholder=t["url_placeholder"]).strip()
 
-    if st.session_state.get("url_html"):
-        source_url = st.session_state.get("url_source", "")
+    if st.button(t["url_btn"]):
+        if not url_input:
+            st.warning("Bitte zuerst eine URL eingeben.")
+        else:
+            try:
+                with st.spinner(t["url_auto_fetch"]):
+                    fetched_html, fetched_fmt = lade_text_von_url(url_input)
+                st.session_state["url_html"] = fetched_html
+                st.session_state["url_preview_area"] = fetched_html
+                st.session_state["url_format"] = fetched_fmt
+                st.session_state["url_source"] = url_input
+            except Exception as exc:
+                st.error(f"{t['err_url']}: {exc}")
+
+    # Wenn im URL-Feld eine andere URL eingetippt wurde als zuletzt geladen, alten State nicht fälschlich verwenden
+    loaded_url = st.session_state.get("url_source", "")
+    if st.session_state.get("url_html") and (not url_input or url_input == loaded_url):
+        source_url = loaded_url
         format_hinweis = st.session_state.get("url_format", "URL (Auto-HTML)")
-        st.caption(source_url)
+        st.caption(f"✓ Geladen: {source_url}")
         edited_url_html = st.text_area(
             t["url_preview"],
-            value=st.session_state["url_html"],
             height=220,
             key="url_preview_area",
         )
@@ -1327,6 +1492,27 @@ with col_count:
 start_clicked = col_btn.button(t["start_btn"], type="primary", use_container_width=True)
 
 if start_clicked:
+    # KOMFORT-FIX: Wenn der Nutzer im URL-Modus eine URL eingegeben hat und direkt auf
+    # "Vollständiges Audit starten" klickt (ohne vorher "URL laden" zu drücken),
+    # laden wir die URL automatisch!
+    if input_source == t["input_sources"][2] and url_input and (
+        not html_payload.strip() or url_input != st.session_state.get("url_source", "")
+    ):
+        try:
+            with st.spinner(t["url_auto_fetch"]):
+                fetched_html, fetched_fmt = lade_text_von_url(url_input)
+            st.session_state["url_html"] = fetched_html
+            st.session_state["url_preview_area"] = fetched_html
+            st.session_state["url_format"] = fetched_fmt
+            st.session_state["url_source"] = url_input
+            source_url = url_input
+            format_hinweis = fetched_fmt
+            html_payload = fetched_html
+            rohtext = html_zu_strukturiertem_text(html_payload)
+        except Exception as exc:
+            st.error(f"{t['err_url']}: {exc}")
+            st.stop()
+
     api_key = get_gemini_api_key()
     if not api_key:
         st.error(t["err_key"])
@@ -1365,7 +1551,6 @@ if start_clicked:
                 (idx - 1) / (len(html_chunks) + 1),
                 text=t["spinner_chunk"].format(idx=idx, total=len(html_chunks)),
             )
-            # Kurze Pause zwischen Chunks schont das Minuten-Rate-Limit (RPM) im Free Tier
             if idx > 1:
                 time.sleep(1.2)
 
