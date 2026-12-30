@@ -29,8 +29,8 @@ except Exception:
     WEASYPRINT_AVAILABLE = False
 
 MAX_ZEICHEN = 30000
-CHUNK_SIZE = 3500
-MAX_CHUNKS = 20
+CHUNK_SIZE = 3200
+MAX_CHUNKS = 12
 
 GITHUB_GUIDES = {
     "de": "https://raw.githubusercontent.com/<OWNER>/<REPO>/<BRANCH>/knowledge/geo_writing_guide_de.md",
