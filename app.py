@@ -1170,4 +1170,313 @@ def erstelle_report_html(
             </div>
         </div>
         <div class="summary-grid">
-            <div class="score-
+            <div class="score-cell"><div class="score-num">{score}/100</div><div>{html.escape(t["metric_score"])}</div></div>
+            <div class="exec-cell"><strong>{html.escape(t["pdf_summary"])}:</strong><br>{html.escape(report.executive_summary)}</div>
+        </div>
+        <div class="disclaimer-box">{html.escape(t["variance_disclaimer"])}</div>
+        <h2>{html.escape(t["pdf_sec1"])}</h2>{entitaeten_html}
+        <h2>{html.escape(t["pdf_sec2"])}</h2>{stellen_html}
+        <h2>{html.escape(t["pdf_sec3"])}</h2>{bausteine_html}
+        <h2 style="page-break-before: always;">{html.escape(t["pdf_sec4"])}</h2>
+        <div class="master-box">{html.escape(report.komplett_optimierter_text)}</div>
+    </body>
+    </html>
+    """
+
+
+def erstelle_geo_pdf_bytes(report_html: str) -> bytes | None:
+    if not WEASYPRINT_AVAILABLE or WeasyHTML is None:
+        return None
+    try:
+        return WeasyHTML(string=report_html).write_pdf()
+    except Exception:
+        return None
+
+
+# ==============================================================================
+# 6. STREAMLIT-UI & AUSFÜHRUNG
+# ==============================================================================
+with st.sidebar:
+    st.header("Sprache / Language")
+    lang_choice = st.radio(
+        "Check & Ausgabe",
+        options=["Deutsch", "English"],
+        horizontal=True,
+        label_visibility="collapsed",
+    )
+    lang_code = "de" if lang_choice == "Deutsch" else "en"
+    t = UI_TEXT[lang_code]
+
+    st.header(t["sidebar_header"])
+    use_gh_playbook = st.checkbox(t["use_gh_label"], value=True)
+    exhaustive_chunks = st.checkbox(t["exhaustive_label"], value=True)
+    modell_name = (
+        st.text_input(t["model_label"], value="gemini-2.5-flash")
+        .replace("models/", "")
+        .strip()
+    )
+    ziel_frage = st.text_input(t["query_label"])
+    zusatz_fokus = st.text_input(t["focus_label"])
+
+st.title(t["title"])
+st.caption(t["caption"])
+
+input_source = st.radio(
+    t["source_mode_label"],
+    options=t["input_sources"],
+    horizontal=True,
+    label_visibility="collapsed",
+)
+
+rohtext = ""
+html_payload = ""
+format_hinweis = "Auto-HTML"
+source_url = ""
+
+if input_source == t["input_sources"][0]:
+    raw_input = rich_paste_auto_html_editor(t)
+    if raw_input and raw_input.strip():
+        html_payload = konvertiere_text_zu_html(raw_input)
+        rohtext = html_zu_strukturiertem_text(html_payload)
+        format_hinweis = "Copy & Paste (Auto-HTML)"
+
+elif input_source == t["input_sources"][1]:
+    uploaded = st.file_uploader(
+        t["upload_label"],
+        type=["md", "markdown", "html", "htm", "txt"],
+    )
+    if uploaded is not None:
+        rohtext, html_payload, format_hinweis = extrahiere_text_aus_upload(uploaded)
+        st.caption(f"{uploaded.name} ({format_hinweis})")
+        st.code(html_payload, language="html")
+
+else:
+    url_input = st.text_input(t["url_label"], placeholder=t["url_placeholder"])
+    if st.button(t["url_btn"]):
+        try:
+            fetched_html, fetched_fmt = lade_text_von_url(url_input)
+            st.session_state["url_html"] = fetched_html
+            st.session_state["url_format"] = fetched_fmt
+            st.session_state["url_source"] = url_input.strip()
+        except Exception as exc:
+            st.error(f"{t['err_url']}: {exc}")
+
+    if st.session_state.get("url_html"):
+        source_url = st.session_state.get("url_source", "")
+        format_hinweis = st.session_state.get("url_format", "URL (Auto-HTML)")
+        st.caption(source_url)
+        edited_url_html = st.text_area(
+            t["url_preview"],
+            value=st.session_state["url_html"],
+            height=220,
+            key="url_preview_area",
+        )
+        html_payload = konvertiere_text_zu_html(edited_url_html)
+        st.session_state["url_html"] = html_payload
+        rohtext = html_zu_strukturiertem_text(html_payload)
+
+if rohtext.strip():
+    with st.expander(t["preview_exp"], expanded=False):
+        st.markdown(rohtext)
+
+col_btn, col_count = st.columns([2, 1])
+with col_count:
+    st.caption(f"{t['char_count']}: {len(rohtext):,} / {MAX_ZEICHEN:,}")
+start_clicked = col_btn.button(t["start_btn"], type="primary", use_container_width=True)
+
+if start_clicked:
+    api_key = get_gemini_api_key()
+    if not api_key:
+        st.error(t["err_key"])
+        st.stop()
+    if len(rohtext.strip()) < 50:
+        st.error(t["err_short"].format(n=len(rohtext.strip())))
+        st.stop()
+    if len(rohtext) > MAX_ZEICHEN:
+        st.error(f"{t['err_long']} ({len(rohtext):,} / {MAX_ZEICHEN:,}).")
+        st.stop()
+
+    playbook_text, source_label = ("", "Standard-Prompt")
+    if use_gh_playbook:
+        playbook_text, source_label = load_github_playbook(lang_code, get_github_token())
+
+    chunk_sys_prompt = t["chunk_sys_prompt"]
+    if playbook_text:
+        chunk_sys_prompt = (
+            f"{chunk_sys_prompt}\n\n"
+            f"REFERENCE PLAYBOOK ({source_label}):\n{playbook_text}"
+        )
+
+    # WICHTIG: Direkt das bereinigte HTML an echten Block-Grenzen splitten (keine doppelte Hin-und-Her-Konvertierung!)
+    html_chunks = (
+        split_html_into_chunks(html_payload, CHUNK_SIZE, MAX_CHUNKS)
+        if exhaustive_chunks
+        else [html_payload]
+    )
+
+    client = genai.Client(api_key=api_key)
+    chunk_results: List[ChunkAuditFindings] = []
+    progress = st.progress(0.0, text="Starte GEO-Prüfung...")
+
+    try:
+        for idx, chunk_html in enumerate(html_chunks, start=1):
+            progress.progress(
+                (idx - 1) / (len(html_chunks) + 1),
+                text=t["spinner_chunk"].format(idx=idx, total=len(html_chunks)),
+            )
+            # Nur EINE saubere Quelle (HTML) übergeben, damit kein Widerspruch zwischen HTML und Text entsteht
+            chunk_prompt = f"""
+SECTION: {idx} of {len(html_chunks)}
+OUTPUT_LANGUAGE: {lang_choice}
+INPUT_FORMAT: {format_hinweis}
+SOURCE_URL: {source_url or "n/a"}
+TARGET_QUERY: {ziel_frage or t["default_query"]}
+FOCUS: {zusatz_fokus or t["default_focus"]}
+
+HTML_SECTION_TO_AUDIT:
+---
+{chunk_html}
+---
+"""
+            resp = call_gemini_structured(
+                client=client,
+                model_name=modell_name,
+                system_instruction=chunk_sys_prompt,
+                user_prompt=chunk_prompt,
+                schema=ChunkAuditFindings,
+                max_tokens=8192,
+            )
+            parsed = parse_structured_response(resp, ChunkAuditFindings)
+            chunk_results.append(parsed)
+
+        progress.progress(len(html_chunks) / (len(html_chunks) + 1), text=t["spinner_merge"])
+        merged = merge_chunk_findings(chunk_results)
+
+        merge_prompt = f"""
+OUTPUT_LANGUAGE: {lang_choice}
+TARGET_QUERY: {ziel_frage or t["default_query"]}
+FOCUS: {zusatz_fokus or t["default_focus"]}
+CHUNKS_AUDITED: {len(html_chunks)}
+
+MERGED_FINDINGS_JSON:
+{merged.model_dump_json()}
+
+ORIGINAL_HTML:
+---
+{html_payload[:MAX_ZEICHEN]}
+---
+"""
+        merge_resp = call_gemini_structured(
+            client=client,
+            model_name=modell_name,
+            system_instruction=t["merge_sys_prompt"],
+            user_prompt=merge_prompt,
+            schema=GeoAuditReport,
+            max_tokens=8192,
+        )
+        report = parse_structured_response(merge_resp, GeoAuditReport)
+    except errors.ServerError:
+        progress.empty()
+        st.error(t["err_server"])
+        st.stop()
+    except Exception as exc:
+        progress.empty()
+        st.error(f"Fehler während der Prüfung: {exc}")
+        st.stop()
+
+    merged_final = merge_chunk_findings([
+        ChunkAuditFindings(
+            entitaeten_semantik_check=report.entitaeten_semantik_check,
+            optimierungs_stellen=report.optimierungs_stellen,
+            fehlende_geo_bausteine=report.fehlende_geo_bausteine,
+        ),
+        merged,
+    ])
+    report.entitaeten_semantik_check = merged_final.entitaeten_semantik_check
+    report.optimierungs_stellen = merged_final.optimierungs_stellen
+    report.fehlende_geo_bausteine = merged_final.fehlende_geo_bausteine
+
+    report_html = erstelle_report_html(
+        report, lang_code, ziel_frage, zusatz_fokus, format_hinweis, source_label, len(html_chunks)
+    )
+    pdf_bytes = erstelle_geo_pdf_bytes(report_html)
+
+    zeitstempel = datetime.now().strftime("%Y%m%d_%H%M")
+    basis_name = f"GEO_Audit_{lang_code.upper()}_{bereinige_dateinamen(report.dokument_titel)}_{zeitstempel}"
+
+    st.session_state["geo_report"] = report
+    st.session_state["geo_report_html"] = report_html
+    st.session_state["geo_pdf_bytes"] = pdf_bytes
+    st.session_state["geo_export_base"] = basis_name
+    st.session_state["geo_lang"] = lang_code
+    st.session_state["geo_chunk_count"] = len(html_chunks)
+    progress.empty()
+
+if "geo_report" in st.session_state:
+    report: GeoAuditReport = st.session_state["geo_report"]
+    ui = UI_TEXT[st.session_state.get("geo_lang", lang_code)]
+    base_name = st.session_state.get("geo_export_base", "GEO_Audit")
+    pdf_bytes = st.session_state.get("geo_pdf_bytes")
+    report_html = st.session_state.get("geo_report_html", "")
+    chunk_count = st.session_state.get("geo_chunk_count", 1)
+
+    st.divider()
+    m1, m2, m3, m4 = st.columns([1, 1, 1, 2])
+    m1.metric(ui["metric_score"], f"{report.geo_score}/100")
+    m2.metric(ui["metric_spots"], len(report.optimierungs_stellen))
+    m3.metric(ui["metric_chunks"], chunk_count)
+
+    if pdf_bytes:
+        m4.download_button(
+            label=ui["download_pdf"],
+            data=pdf_bytes,
+            file_name=f"{base_name}.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
+    else:
+        st.caption(ui["pdf_fallback_info"])
+        m4.download_button(
+            label=ui["download_html"],
+            data=report_html.encode("utf-8"),
+            file_name=f"{base_name}.html",
+            mime="text/html",
+            use_container_width=True,
+        )
+
+    st.write(report.executive_summary)
+    st.info(ui["variance_disclaimer"])
+
+    tab1, tab2, tab3, tab4 = st.tabs(ui["tabs"])
+    with tab1:
+        for item in report.entitaeten_semantik_check:
+            with st.expander(f"{item.entitaet_oder_begriff} — {item.status}"):
+                st.write(item.semantische_pruefung)
+                st.success(item.empfohlene_prazisierung)
+    with tab2:
+        for i, s in enumerate(report.optimierungs_stellen, 1):
+            with st.expander(f"#{i} {s.position_hinweis} [{s.prioritaet}]"):
+                st.caption(s.geo_kategorie)
+                st.markdown(f"> {s.original_zitat}")
+                st.write(s.warum_problematisch)
+                st.write(s.wie_optimieren)
+                st.success(s.was_schreiben_vorschlag)
+    with tab3:
+        for b in report.fehlende_geo_bausteine:
+            with st.expander(b.baustein_titel):
+                st.write(b.warum_wichtig)
+                st.code(b.fertige_vorlage, language=None)
+    with tab4:
+        optimiertes_html = konvertiere_text_zu_html(report.komplett_optimierter_text)
+        st.markdown(report.komplett_optimierter_text)
+        with st.expander(ui["master_raw_exp"], expanded=True):
+            st.text_area(
+                ui["master_label"],
+                value=optimiertes_html,
+                height=260,
+            )
+            st.text_area(
+                ui["master_md_label"],
+                value=report.komplett_optimierter_text,
+                height=220,
+            )
