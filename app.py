@@ -221,16 +221,18 @@ def split_into_chunks(
 
 
 def rich_paste_editor(labels: dict, height: int = 240) -> str:
-    """Ermöglicht Copy & Paste mit sichtbarer Formatierung + direktem Kopier-Button."""
+    """Erkennt HTML automatisch beim Paste und synchronisiert es in die Textarea."""
+    payload_label = labels["paste_payload_label"]
     component_html = f"""
     <div style="font-family: system-ui, -apple-system, sans-serif;">
-      <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
+      <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap; align-items:center;">
         <button type="button" onclick="fmt('bold')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;"><b>B</b></button>
         <button type="button" onclick="fmt('italic')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;"><i>I</i></button>
         <button type="button" onclick="fmt('formatBlock','H2')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;">H2</button>
         <button type="button" onclick="fmt('formatBlock','H3')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;">H3</button>
         <button type="button" onclick="fmt('insertUnorderedList')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;">• List</button>
         <button type="button" onclick="clearEditor()" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#fff; cursor:pointer;">{html.escape(labels["clear_btn"])}</button>
+        <span id="badge" style="font-size:11px; padding:2px 8px; border-radius:999px; background:#eef2ff; color:#3730a3; font-weight:600;">Auto-HTML bereit</span>
       </div>
       <div id="editor" contenteditable="true"
            style="min-height:{height}px; max-height:280px; overflow:auto; padding:12px;
@@ -239,7 +241,7 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
         {html.escape(labels["editor_placeholder"])}
       </div>
       <div style="margin-top:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-        <button type="button" onclick="copyHtmlToClipboard()"
+        <button type="button" onclick="syncToAuditField(true)"
                 style="padding:7px 14px; border-radius:6px; border:1px solid #4f46e5;
                        background:#4f46e5; color:#fff; cursor:pointer; font-weight:600;">
           {html.escape(labels["copy_html_btn"])}
@@ -250,47 +252,109 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
     <script>
       const editor = document.getElementById('editor');
       const statusEl = document.getElementById('status');
+      const badgeEl = document.getElementById('badge');
+      const targetLabel = {payload_label!r};
 
       function fmt(cmd, val = null) {{
         editor.focus();
         document.execCommand(cmd, false, val);
+        syncToAuditField(false);
       }}
 
       function clearEditor() {{
         editor.innerHTML = '';
+        badgeEl.textContent = 'Leer';
         statusEl.textContent = '';
+        setAuditTextarea('');
+      }}
+
+      function htmlToMarkdown(rawHtml) {{
+        const tmp = document.createElement('div');
+        tmp.innerHTML = rawHtml;
+        tmp.querySelectorAll('script,style,noscript,svg,nav,footer,header,aside').forEach(el => el.remove());
+
+        function walk(node) {{
+          if (node.nodeType === Node.TEXT_NODE) {{
+            return node.textContent.replace(/[ \\t\\r]+/g, ' ');
+          }}
+          if (node.nodeType !== Node.ELEMENT_NODE) return '';
+          const tag = node.tagName.toLowerCase();
+          const inner = Array.from(node.childNodes).map(walk).join('').trim();
+
+          if (/^h[1-6]$/.test(tag)) {{
+            const level = '#'.repeat(Number(tag[1]));
+            return `\\n\\n${{level}} ${{inner}}\\n\\n`;
+          }}
+          if (tag === 'li') return `\\n- ${{inner}}`;
+          if (tag === 'br') return '\\n';
+          if (['p', 'div', 'blockquote', 'section', 'article', 'pre', 'tr'].includes(tag)) {{
+            return `\\n\\n${{inner}}\\n\\n`;
+          }}
+          return inner;
+        }}
+
+        return walk(tmp).replace(/\\n{{3,}}/g, '\\n\\n').trim();
+      }}
+
+      function setAuditTextarea(value) {{
+        try {{
+          const parentDoc = window.parent.document;
+          const areas = Array.from(parentDoc.querySelectorAll('textarea'));
+          const target = areas.find(ta => ta.getAttribute('aria-label') === targetLabel) || areas[0];
+          if (!target) return false;
+          const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
+          setter.call(target, value);
+          target.dispatchEvent(new Event('input', {{ bubbles: true }}));
+          target.dispatchEvent(new Event('change', {{ bubbles: true }}));
+          return true;
+        }} catch (err) {{
+          return false;
+        }}
+      }}
+
+      function syncToAuditField(copyClip) {{
+        const rawHtml = editor.innerHTML.trim();
+        const isHtml = /<\\s*\\/?\\s*(p|h[1-6]|ul|ol|li|div|span|strong|em|b|i|br|blockquote|pre|code|table|tr|td|th|section|article)\\b/i.test(rawHtml);
+        const payload = isHtml ? htmlToMarkdown(rawHtml) : editor.innerText.trim();
+        badgeEl.textContent = isHtml ? 'HTML automatisch erkannt' : 'Text erkannt';
+
+        const synced = setAuditTextarea(payload);
+        if (synced) {{
+          statusEl.textContent = isHtml
+            ? 'HTML automatisch erkannt & in das Audit-Feld übernommen.'
+            : 'Text automatisch in das Audit-Feld übernommen.';
+        }} else if (copyClip && payload) {{
+          navigator.clipboard.writeText(payload).then(() => {{
+            statusEl.textContent = {labels["copied_msg"]!r};
+          }}).catch(() => {{
+            statusEl.textContent = 'Bitte unten manuell einfügen.';
+          }});
+        }}
       }}
 
       editor.addEventListener('paste', (e) => {{
         const clipboard = e.clipboardData || window.clipboardData;
         const pastedHtml = clipboard ? clipboard.getData('text/html') : '';
+        const pastedText = clipboard ? clipboard.getData('text/plain') : '';
         if (pastedHtml) {{
           e.preventDefault();
           document.execCommand('insertHTML', false, pastedHtml);
-          statusEl.textContent = {labels["html_detected_msg"]!r};
+          badgeEl.textContent = 'HTML erkannt';
+          setTimeout(() => syncToAuditField(false), 10);
+        }} else if (pastedText) {{
+          badgeEl.textContent = 'Plaintext erkannt';
+          setTimeout(() => syncToAuditField(false), 10);
         }}
       }});
 
-      function copyHtmlToClipboard() {{
-        const htmlContent = editor.innerHTML.trim();
-        if (!htmlContent) return;
-        navigator.clipboard.writeText(htmlContent).then(() => {{
-          statusEl.textContent = {labels["copied_msg"]!r};
-        }}).catch(() => {{
-          const ta = document.createElement('textarea');
-          ta.value = htmlContent;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand('copy');
-          document.body.removeChild(ta);
-          statusEl.textContent = {labels["copied_msg"]!r};
-        }});
-      }}
+      editor.addEventListener('input', () => {{
+        setTimeout(() => syncToAuditField(false), 50);
+      }});
     </script>
     """
-    components.html(component_html, height=405, scrolling=True)
+    components.html(component_html, height=365, scrolling=False)
     return st.text_area(
-        labels["paste_payload_label"],
+        payload_label,
         height=140,
         key="rich_paste_payload",
         placeholder=labels["paste_payload_placeholder"],
@@ -313,12 +377,11 @@ UI_TEXT = {
         "input_tabs": ["Formatiert / Text", "Datei-Upload", "URL"],
         "input_modes": ["Formatierter Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Hier formatierten Text einfügen (Strg+V / Cmd+V)...",
-        "html_detected_msg": "HTML erkannt – bitte unten einfügen oder kopieren.",
-        "copy_html_btn": "HTML für Audit kopieren",
+        "copy_html_btn": "Neu synchronisieren / Kopieren",
         "clear_btn": "Leeren",
-        "copied_msg": "HTML kopiert – jetzt unten einfügen.",
+        "copied_msg": "Übernommen – jetzt unten einfügen.",
         "paste_payload_label": "Übernommener Text / HTML für das Audit",
-        "paste_payload_placeholder": "Nach 'HTML für Audit kopieren' hier einfügen (oder direkt Markdown/HTML einfügen)...",
+        "paste_payload_placeholder": "Wird beim Einfügen oben automatisch übernommen (oder hier direkt einfügen)...",
         "text_label": "Dein Text (Markdown / strukturiert)",
         "text_placeholder": f"Text oder Markdown einfügen (50 bis {MAX_ZEICHEN:,} Zeichen)...",
         "upload_label": "Formatierte Datei laden (.md, .html, .txt)",
@@ -399,12 +462,11 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "input_tabs": ["Formatted / Text", "File Upload", "URL"],
         "input_modes": ["Formatted Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Paste formatted text here (Ctrl+V / Cmd+V)...",
-        "html_detected_msg": "HTML detected – paste it below or copy.",
-        "copy_html_btn": "Copy HTML for audit",
+        "copy_html_btn": "Re-sync / Copy",
         "clear_btn": "Clear",
-        "copied_msg": "HTML copied – paste it below.",
+        "copied_msg": "Synced – paste below if needed.",
         "paste_payload_label": "Captured text / HTML for the audit",
-        "paste_payload_placeholder": "Paste here after 'Copy HTML for audit' (or paste Markdown/HTML directly)...",
+        "paste_payload_placeholder": "Auto-synced on paste above (or paste directly here)...",
         "text_label": "Your text (Markdown / structured)",
         "text_placeholder": f"Paste text or Markdown (50 to {MAX_ZEICHEN:,} characters)...",
         "upload_label": "Upload formatted file (.md, .html, .txt)",
