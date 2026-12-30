@@ -42,6 +42,11 @@ HTML_TAG_RE = re.compile(
     re.I,
 )
 
+BLOCK_SPLIT_RE = re.compile(
+    r"(</(?:p|h[1-6]|ul|ol|table|blockquote|pre)>)\s*",
+    flags=re.I,
+)
+
 st.set_page_config(
     page_title="GEO- & Semantik-Auditor",
     page_icon="🚀",
@@ -127,7 +132,7 @@ def _inline_format_zu_html(text: str) -> str:
 
 def bereinige_html(raw_html: str) -> str:
     """
-    Bereinigt HTML aus Word/Google Docs/Webseiten OHNE Leerzeichen an Inline-Tags
+    Bereinigt HTML aus Word/Google Docs/Webseiten, ohne Leerzeichen an Inline-Tags
     oder Zeilenumbrüche zwischen Blöcken zu verschlucken.
     """
     cleaned = normalisiere_unicode_whitespace(raw_html)
@@ -140,8 +145,7 @@ def bereinige_html(raw_html: str) -> str:
     )
     cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.S)
 
-    # Verschiebe führende/nachfolgende Leerzeichen aus Inline-Tags nach außen,
-    # damit z. B. "ist<strong> sehr </strong>gut" niemals zu "ist<strong>sehr</strong>gut" klebt
+    # Führende/nachfolgende Leerzeichen aus Inline-Tags nach außen schieben
     cleaned = re.sub(
         r"<(strong|b|em|i|span|a|code)(\s[^>]*)?>(\s+)",
         r"\3<\1>",
@@ -162,7 +166,7 @@ def bereinige_html(raw_html: str) -> str:
     }
     inline_tags = {"strong", "em", "code", "br"}
     unknown_block_wrappers = {
-        "div", "section", "article", "main", "figure", "figcaption", "dd", "dt", "dl"
+        "div", "section", "article", "main", "figure", "figcaption", "dd", "dt", "dl",
     }
 
     def _clean_tag(match: re.Match) -> str:
@@ -176,7 +180,6 @@ def bereinige_html(raw_html: str) -> str:
         if tag == "br":
             return "<br>\n"
         if tag in unknown_block_wrappers:
-            # Unbekannte Block-Container als Absatzumbruch behandeln statt Wörter zusammenzukleben
             return "\n</p>\n<p>" if slash else "<p>"
         if tag in block_tags:
             if slash:
@@ -184,12 +187,10 @@ def bereinige_html(raw_html: str) -> str:
             return f"<{tag}>"
         if tag in inline_tags:
             return f"<{slash}{tag}>"
-        # Unbekannte Inline-Tags (z. B. <span>, <a ...>, <font>) entfernen, Inhalt & Spaces bleiben erhalten
         return ""
 
     cleaned = re.sub(r"<\s*(/?)\s*([a-zA-Z0-9]+)(?:\s[^>]*)?>", _clean_tag, cleaned)
 
-    # Verschachtelte oder leere <p>-Artefakte aus div-Umwandlungen glätten
     cleaned = re.sub(r"<p>\s*<(h[1-6]|ul|ol|table|blockquote|pre|p)>", r"<\1>", cleaned, flags=re.I)
     cleaned = re.sub(r"</(h[1-6]|ul|ol|table|blockquote|pre|p)>\s*</p>", r"</\1>\n", cleaned, flags=re.I)
     cleaned = re.sub(r"<p>\s*(?:<br>\s*)*</p>", "", cleaned, flags=re.I)
@@ -270,14 +271,10 @@ def konvertiere_text_zu_html(raw_text: str) -> str:
 
 
 def html_zu_strukturiertem_text(raw_html: str) -> str:
-    """
-    Wandelt HTML in lesbares Markdown um, OHNE Leerzeichen an Inline-Tags
-    oder Zeilenumbrüche zu verlieren.
-    """
+    """Wandelt HTML in lesbares Markdown für Vorschau & Zeichenzählung um."""
     cleaned = bereinige_html(raw_html)
 
     def _strip_inline_preserve_spaces(fragment: str) -> str:
-        # Inline-Tags entfernen, ohne angrenzende Leerzeichen zu löschen
         s = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
         s = re.sub(r"<(strong|b)>", "**", s, flags=re.I)
         s = re.sub(r"</(strong|b)>", "**", s, flags=re.I)
@@ -315,7 +312,6 @@ def html_zu_strukturiertem_text(raw_html: str) -> str:
     )
     cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.I)
 
-    # Inline-Formatierung im Fließtext erhalten, ohne Wörter zusammenzukleben
     cleaned = re.sub(r"<(strong|b)>", "**", cleaned, flags=re.I)
     cleaned = re.sub(r"</(strong|b)>", "**", cleaned, flags=re.I)
     cleaned = re.sub(r"<(em|i)>", "*", cleaned, flags=re.I)
@@ -333,14 +329,12 @@ def split_html_into_chunks(
     clean_html: str, max_chars: int = CHUNK_SIZE, max_chunks: int = MAX_CHUNKS
 ) -> List[str]:
     """
-    Teilt direkt das bereinigte HTML an echten Block-Grenzen (</p>, </h1-6>, </ul>, </ol>, </table>),
-    damit keine doppelte Rückkonvertierung Leerzeichen oder Umbrüche verfälscht.
+    Teilt das bereinigte HTML ohne Lookbehind-Fehler an schließenden Block-Tags
+    (</p>, </h1-6>, </ul>, </ol>, </table>, </blockquote>, </pre>).
     """
-    blocks = [
-        b.strip()
-        for b in re.split(r"(?<=</p>|</h1>|</h2>|</h3>|</h4>|</h5>|</h6>|</ul>|</ol>|</table>|</blockquote>|</pre>)\s*", clean_html)
-        if b and b.strip()
-    ]
+    marked = BLOCK_SPLIT_RE.sub(r"\1\n<!--CHUNK_BREAK-->\n", clean_html)
+    blocks = [b.strip() for b in marked.split("<!--CHUNK_BREAK-->") if b and b.strip()]
+
     if not blocks:
         return [clean_html.strip()]
 
@@ -381,7 +375,7 @@ def on_html_textarea_change() -> None:
 def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
     """
     Verlustfreier Rich-Paste-Editor: Erhält Leerzeichen innerhalb/außerhalb von Inline-Tags
-    und echte Zeilenumbrüche exakt wie im Original.
+    und echte Zeilenumbrüche wie im Original.
     """
     target_aria_label = labels["paste_payload_label"]
     component_html = f"""
@@ -503,7 +497,6 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
 
         function cleanNode(node) {{
           if (node.nodeType === Node.TEXT_NODE) {{
-            // WICHTIG: Niemals .trim() auf Text-Nodes anwenden, sonst gehen Leerzeichen zwischen Wörtern verloren!
             return escapeHtml(node.textContent).replace(/[ \\t\\n\\r]+/g, ' ');
           }}
           if (node.nodeType !== Node.ELEMENT_NODE) return '';
@@ -513,7 +506,6 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
           if (tag === 'I') tag = 'EM';
           if (tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE') tag = 'P';
 
-          // Google Docs nutzt oft <span style="font-weight:700"> statt <strong>
           if (tag === 'SPAN') {{
             const fw = (node.style && node.style.fontWeight) ? String(node.style.fontWeight) : '';
             const fs = (node.style && node.style.fontStyle) ? String(node.style.fontStyle) : '';
@@ -534,7 +526,6 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
           const childrenHtml = Array.from(node.childNodes).map(cleanNode).join('');
 
           if (inlineTags.has(tag)) {{
-            // Führende und nachfolgende Leerzeichen NACH AUSSEN schieben statt wegzutrimmen!
             const lead = childrenHtml.match(/^\\s*/)[0];
             const trail = childrenHtml.match(/\\s*$/)[0];
             const core = childrenHtml.trim();
@@ -558,12 +549,11 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
             return `<${{lower}}>${{trimmedBlock}}</${{lower}}>\\n\\n`;
           }}
 
-          // Alle sonstigen Wrapper (z. B. <a>, <font>): Inhalt inkl. Leerzeichen unverändert durchreichen
           return childrenHtml;
         }}
 
         let result = Array.from(clone.childNodes).map(cleanNode).join('');
-        result = result.replace(/[ \\t]{2,}/g, ' ').replace(/ *\\n */g, '\\n').trim();
+        result = result.replace(/[ \\t]{{2,}}/g, ' ').replace(/ *\\n */g, '\\n').trim();
         if (result && !/<(p|h[1-6]|ul|ol|table|blockquote|pre)\\b/i.test(result)) {{
           result = `<p>${{result}}</p>`;
         }}
@@ -709,7 +699,7 @@ UI_TEXT = {
         "focus_label": "Stil & Schwerpunkt (optional)",
         "source_mode_label": "Eingabequelle wählen",
         "input_sources": ["Text / Copy & Paste (Auto-HTML)", "Datei-Upload", "URL laden"],
-        "editor_placeholder": "Hier Text oder formatierten Inhalt einfügen (Strg+V / Cmd+V) – Leerzeichen & Umbrüche bleiben exakt erhalten...",
+        "editor_placeholder": "Hier Text oder formatierten Inhalt einfügen (Strg+V / Cmd+V) – Leerzeichen & Umbrüche bleiben erhalten...",
         "clear_btn": "Leeren",
         "paste_payload_label": "Automatisch erzeugtes HTML für das Audit (editierbar)",
         "paste_payload_placeholder": "Oben einfügen oder Text direkt hier hineinkopieren – wird automatisch in sauberes HTML umgewandelt...",
@@ -768,8 +758,8 @@ Du bist ein präziser, fairer GEO- & Semantik-Auditor. Prüfe den übergebenen H
 7. Semantische HTML-Gliederung (sinnvolle H2/H3-Hierarchie, Listen/Tabellen für Aufzählungen)
 
 STRIKTE ANTI-FEHLALARM-REGELN (ZWINGEND EINHALTEN):
-- KEIN KORREKTORAT / KEINE WHITESPACE-KRITIK: Bemängle NIEMALS angeblich fehlende Leerzeichen, doppelte Leerzeichen, fehlende Zeilenumbrüche, `<br>`/`<p>`-Umbrüche oder Worttrennungen. HTML rendert Whitespace automatisch; `<p>`, `<br>`, `<ul>`, `<li>` und `<h2>`–`<h6>` gelten als reguläre Umbrüche.
-- ERFINDE KEINE FEHLER: Wenn ein Satz oder Absatz bereits klar, präzise und gut strukturiert ist, gib KEINEN Befund dafür aus (eine leere Liste ist ausdrücklich erlaubt, wenn ein Abschnitt stark ist!).
+- KEIN KORREKTORAT / KEINE WHITESPACE-KRITIK: Bemängle keine angeblich fehlenden Leerzeichen, doppelten Leerzeichen, fehlenden Zeilenumbrüche, `<br>`/`<p>`-Umbrüche oder Worttrennungen. HTML rendert Whitespace automatisch; `<p>`, `<br>`, `<ul>`, `<li>` und `<h2>`–`<h6>` gelten als reguläre Umbrüche.
+- ERFINDE KEINE FEHLER: Wenn ein Satz oder Absatz bereits klar, präzise und gut strukturiert ist, gib KEINEN Befund dafür aus (eine leere Liste ist ausdrücklich erlaubt, wenn ein Abschnitt stark ist).
 - Melde ausschließlich echte semantische, inhaltliche oder strukturelle GEO-Hebel mit spürbarem Mehrwert für KI-Antwortsysteme.
 - Antworte ausschließlich auf DEUTSCH. Erfinde keine Statistiken oder Studien; nutze [Platzhalter].
 """,
@@ -851,8 +841,8 @@ You are an accurate, fair GEO & semantic auditor. Audit the provided HTML sectio
 7. Semantic HTML hierarchy (logical H2/H3 structure, lists/tables for enumerations)
 
 STRICT ANTI-FALSE-POSITIVE RULES (MANDATORY):
-- NO WHITESPACE OR LINE-BREAK NITPICKING: NEVER report alleged missing spaces, extra spaces, missing line breaks, or `<br>`/`<p>` formatting artifacts. `<p>`, `<br>`, `<ul>`, `<li>`, and `<h2>`–`<h6>` already represent proper line and paragraph breaks.
-- DO NOT INVENT ERRORS: If a passage is already clear, precise, and well-structured, return NO finding for it (returning an empty list for a strong section is encouraged!).
+- NO WHITESPACE OR LINE-BREAK NITPICKING: Do not report alleged missing spaces, extra spaces, missing line breaks, or `<br>`/`<p>` formatting artifacts. `<p>`, `<br>`, `<ul>`, `<li>`, and `<h2>`–`<h6>` already represent proper line and paragraph breaks.
+- DO NOT INVENT ERRORS: If a passage is already clear, precise, and well-structured, return NO finding for it (returning an empty list for a strong section is encouraged).
 - Only report genuine semantic, factual, or structural GEO improvements that meaningfully aid AI answer engines.
 - Output strictly in ENGLISH. Do not fabricate statistics or studies; use [brackets].
 """,
@@ -919,7 +909,7 @@ FALSE_POSITIVE_PATTERNS = re.compile(
 
 
 def ist_whitespace_fehlalarm(stelle: GeoStelle) -> bool:
-    """Sicherheitsnetz: Filtert trotzdem durchgerutschte Leerzeichen-/Umbruch-Scheinbefunde heraus."""
+    """Sicherheitsnetz: Filtert durchgerutschte Leerzeichen-/Umbruch-Scheinbefunde heraus."""
     kombi = f"{stelle.warum_problematisch} {stelle.wie_optimieren}"
     return bool(FALSE_POSITIVE_PATTERNS.search(kombi))
 
@@ -1307,7 +1297,6 @@ if start_clicked:
             f"REFERENCE PLAYBOOK ({source_label}):\n{playbook_text}"
         )
 
-    # WICHTIG: Direkt das bereinigte HTML an echten Block-Grenzen splitten (keine doppelte Hin-und-Her-Konvertierung!)
     html_chunks = (
         split_html_into_chunks(html_payload, CHUNK_SIZE, MAX_CHUNKS)
         if exhaustive_chunks
@@ -1324,7 +1313,6 @@ if start_clicked:
                 (idx - 1) / (len(html_chunks) + 1),
                 text=t["spinner_chunk"].format(idx=idx, total=len(html_chunks)),
             )
-            # Nur EINE saubere Quelle (HTML) übergeben, damit kein Widerspruch zwischen HTML und Text entsteht
             chunk_prompt = f"""
 SECTION: {idx} of {len(html_chunks)}
 OUTPUT_LANGUAGE: {lang_choice}
