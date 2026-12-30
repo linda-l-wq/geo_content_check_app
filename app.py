@@ -2,6 +2,7 @@ import html
 import os
 import re
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -220,9 +221,28 @@ def split_into_chunks(
     return chunks
 
 
+def _consume_paste_query_param() -> None:
+    """Liest einmalig einen per Paste übergebenen Text aus st.query_params in session_state."""
+    raw_b64 = st.query_params.get("paste_b64", "")
+    if raw_b64:
+        try:
+            import base64
+
+            padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
+            if decoded.strip():
+                st.session_state["rich_paste_payload"] = decoded[:MAX_ZEICHEN]
+        except Exception:
+            pass
+        finally:
+            try:
+                del st.query_params["paste_b64"]
+            except Exception:
+                pass
+
+
 def rich_paste_editor(labels: dict, height: int = 240) -> str:
-    """Erkennt HTML automatisch beim Paste und synchronisiert es in die Textarea."""
-    payload_label = labels["paste_payload_label"]
+    """Erkennt HTML automatisch beim Paste und übernimmt es sauber in den React-State."""
     component_html = f"""
     <div style="font-family: system-ui, -apple-system, sans-serif;">
       <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap; align-items:center;">
@@ -241,7 +261,7 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
         {html.escape(labels["editor_placeholder"])}
       </div>
       <div style="margin-top:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
-        <button type="button" onclick="syncToAuditField(true)"
+        <button type="button" onclick="syncViaQueryParam()"
                 style="padding:7px 14px; border-radius:6px; border:1px solid #4f46e5;
                        background:#4f46e5; color:#fff; cursor:pointer; font-weight:600;">
           {html.escape(labels["copy_html_btn"])}
@@ -253,19 +273,18 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
       const editor = document.getElementById('editor');
       const statusEl = document.getElementById('status');
       const badgeEl = document.getElementById('badge');
-      const targetLabel = {payload_label!r};
+      let lastSynced = '';
 
       function fmt(cmd, val = null) {{
         editor.focus();
         document.execCommand(cmd, false, val);
-        syncToAuditField(false);
       }}
 
       function clearEditor() {{
         editor.innerHTML = '';
         badgeEl.textContent = 'Leer';
         statusEl.textContent = '';
-        setAuditTextarea('');
+        lastSynced = '';
       }}
 
       function htmlToMarkdown(rawHtml) {{
@@ -296,34 +315,26 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
         return walk(tmp).replace(/\\n{{3,}}/g, '\\n\\n').trim();
       }}
 
-      function setAuditTextarea(value) {{
-        try {{
-          const parentDoc = window.parent.document;
-          const areas = Array.from(parentDoc.querySelectorAll('textarea'));
-          const target = areas.find(ta => ta.getAttribute('aria-label') === targetLabel) || areas[0];
-          if (!target) return false;
-          const setter = Object.getOwnPropertyDescriptor(window.parent.HTMLTextAreaElement.prototype, 'value').set;
-          setter.call(target, value);
-          target.dispatchEvent(new Event('input', {{ bubbles: true }}));
-          target.dispatchEvent(new Event('change', {{ bubbles: true }}));
-          return true;
-        }} catch (err) {{
-          return false;
-        }}
+      function toBase64Url(str) {{
+        const bytes = new TextEncoder().encode(str.slice(0, 14000));
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        return btoa(bin).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
       }}
 
-      function syncToAuditField(copyClip) {{
+      function syncViaQueryParam() {{
         const rawHtml = editor.innerHTML.trim();
         const isHtml = /<\\s*\\/?\\s*(p|h[1-6]|ul|ol|li|div|span|strong|em|b|i|br|blockquote|pre|code|table|tr|td|th|section|article)\\b/i.test(rawHtml);
         const payload = isHtml ? htmlToMarkdown(rawHtml) : editor.innerText.trim();
-        badgeEl.textContent = isHtml ? 'HTML automatisch erkannt' : 'Text erkannt';
+        badgeEl.textContent = isHtml ? 'HTML erkannt' : 'Text erkannt';
+        if (!payload || payload === lastSynced) return;
+        lastSynced = payload;
 
-        const synced = setAuditTextarea(payload);
-        if (synced) {{
-          statusEl.textContent = isHtml
-            ? 'HTML automatisch erkannt & in das Audit-Feld übernommen.'
-            : 'Text automatisch in das Audit-Feld übernommen.';
-        }} else if (copyClip && payload) {{
+        try {{
+          const url = new URL(window.parent.location.href);
+          url.searchParams.set('paste_b64', toBase64Url(payload));
+          window.parent.location.replace(url.toString());
+        }} catch (err) {{
           navigator.clipboard.writeText(payload).then(() => {{
             statusEl.textContent = {labels["copied_msg"]!r};
           }}).catch(() => {{
@@ -335,26 +346,20 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
       editor.addEventListener('paste', (e) => {{
         const clipboard = e.clipboardData || window.clipboardData;
         const pastedHtml = clipboard ? clipboard.getData('text/html') : '';
-        const pastedText = clipboard ? clipboard.getData('text/plain') : '';
         if (pastedHtml) {{
           e.preventDefault();
           document.execCommand('insertHTML', false, pastedHtml);
           badgeEl.textContent = 'HTML erkannt';
-          setTimeout(() => syncToAuditField(false), 10);
-        }} else if (pastedText) {{
+        }} else {{
           badgeEl.textContent = 'Plaintext erkannt';
-          setTimeout(() => syncToAuditField(false), 10);
         }}
-      }});
-
-      editor.addEventListener('input', () => {{
-        setTimeout(() => syncToAuditField(false), 50);
+        setTimeout(syncViaQueryParam, 80);
       }});
     </script>
     """
     components.html(component_html, height=365, scrolling=False)
     return st.text_area(
-        payload_label,
+        labels["paste_payload_label"],
         height=140,
         key="rich_paste_payload",
         placeholder=labels["paste_payload_placeholder"],
@@ -377,9 +382,9 @@ UI_TEXT = {
         "input_tabs": ["Formatiert / Text", "Datei-Upload", "URL"],
         "input_modes": ["Formatierter Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Hier formatierten Text einfügen (Strg+V / Cmd+V)...",
-        "copy_html_btn": "Neu synchronisieren / Kopieren",
+        "copy_html_btn": "In Audit übernehmen",
         "clear_btn": "Leeren",
-        "copied_msg": "Übernommen – jetzt unten einfügen.",
+        "copied_msg": "Kopiert – bitte unten einfügen.",
         "paste_payload_label": "Übernommener Text / HTML für das Audit",
         "paste_payload_placeholder": "Wird beim Einfügen oben automatisch übernommen (oder hier direkt einfügen)...",
         "text_label": "Dein Text (Markdown / strukturiert)",
@@ -462,9 +467,9 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "input_tabs": ["Formatted / Text", "File Upload", "URL"],
         "input_modes": ["Formatted Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Paste formatted text here (Ctrl+V / Cmd+V)...",
-        "copy_html_btn": "Re-sync / Copy",
+        "copy_html_btn": "Apply to audit",
         "clear_btn": "Clear",
-        "copied_msg": "Synced – paste below if needed.",
+        "copied_msg": "Copied – paste below.",
         "paste_payload_label": "Captured text / HTML for the audit",
         "paste_payload_placeholder": "Auto-synced on paste above (or paste directly here)...",
         "text_label": "Your text (Markdown / structured)",
@@ -857,6 +862,8 @@ def erstelle_geo_pdf_bytes(report_html: str) -> bytes | None:
 # ==============================================================================
 # 6. STREAMLIT-UI & AUSFÜHRUNG
 # ==============================================================================
+_consume_paste_query_param()
+
 with st.sidebar:
     st.header("Sprache / Language")
     lang_choice = st.radio(
