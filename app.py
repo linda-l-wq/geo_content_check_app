@@ -273,8 +273,11 @@ class _WebArticleExtractor(HTMLParser):
 
     def get_clean_html(self) -> str:
         raw = "".join(self.out)
-        raw = re.sub(r"<(strong|em|code)>(\s+)", r"\2<\1>", raw)
-        raw = re.sub(r"(\s+)</(strong|em|code)>", r"</\1>\2", raw)
+        # Nur saubere, geschlossene Inline-Tags anfassen – keine verstümmelten Fragmente
+        raw = re.sub(r"<(strong|em|code)>([ \t]+)", r"\2<\1>", raw)
+        raw = re.sub(r"([ \t]+)</(strong|em|code)>", r"</\1>\2", raw)
+        # Kaputte Tag-Fragmente wie </ >strong oder < /em> entfernen
+        raw = re.sub(r"</?\s*/?\s*(?:strong|em|code|p|h[1-6])\s*>", "", raw)
         raw = re.sub(r"<(p|h[1-6]|li|strong|em|code|blockquote)>\s*</\1>", "", raw)
         raw = re.sub(r"<(ul|ol|table|thead|tbody|tr)>\s*</\1>", "", raw)
         raw = re.sub(r"[ \t]{2,}", " ", raw)
@@ -927,7 +930,7 @@ UI_TEXT = {
         "default_focus": "Alle 7 GEO- & Semantik-Kriterien (substanzbasiert)",
         "chunk_sys_prompt": """
 Du bist ein präziser, fairer GEO- & Semantik-Auditor. Prüfe den übergebenen HTML-Abschnitt auf diese 7 inhaltlichen und semantischen GEO-Kriterien:
-1. Entitäten- & Semantik-Klarheit (unklare Pronomen/Bezüge, mehrdeutige Begriffe)
+1. Entitäten- & Semantik-Klarheit (nur echte benannte Entitäten, Institutionen, Fonds, Gesetze, Systeme – KEINE Pronomen wie „Du“ oder Übergänge wie „Das heißt“)
 2. Direct-Answer-Snippets (Inverted Pyramid: direkte Antwort am Abschnittsanfang)
 3. Fakten-, Zahlen- & Präzisionsdichte (konkrete Angaben statt vager Aussagen)
 4. E-E-A-T & Quellennähe (Belege, Methodik, Nachvollziehbarkeit)
@@ -936,14 +939,14 @@ Du bist ein präziser, fairer GEO- & Semantik-Auditor. Prüfe den übergebenen H
 7. Semantische HTML-Gliederung (sinnvolle H2/H3-Hierarchie, Listen/Tabellen für Aufzählungen)
 
 STRIKTE ANTI-FEHLALARM-REGELN (ZWINGEND EINHALTEN):
-- KEIN KORREKTORAT / KEINE WHITESPACE-KRITIK: Bemängle keine angeblich fehlenden Leerzeichen, doppelten Leerzeichen, fehlenden Zeilenumbrüche, `<br>`/`<p>`-Umbrüche oder Worttrennungen. HTML rendert Whitespace automatisch; `<p>`, `<br>`, `<ul>`, `<li>` und `<h2>`–`<h6>` gelten als reguläre Umbrüche.
-- ERFINDE KEINE FEHLER: Wenn ein Satz oder Absatz bereits klar, präzise und gut strukturiert ist, gib KEINEN Befund dafür aus (eine leere Liste ist ausdrücklich erlaubt, wenn ein Abschnitt stark ist).
+- KEIN KORREKTORAT / KEINE WHITESPACE- ODER HTML-SYNTAX-KRITIK: Bemängle keine angeblich fehlenden Leerzeichen, doppelten Leerzeichen, fehlenden Zeilenumbrüche, `<br>`/`<p>`-Umbrüche oder kaputten HTML-Tags aus dem Parser.
+- ERFINDE KEINE FEHLER: Wenn ein Satz oder Absatz bereits klar, präzise und gut strukturiert ist, gib KEINEN Befund dafür aus.
 - Melde ausschließlich echte semantische, inhaltliche oder strukturelle GEO-Hebel mit spürbarem Mehrwert für KI-Antwortsysteme.
 - Antworte ausschließlich auf DEUTSCH. Erfinde keine Statistiken oder Studien; nutze [Platzhalter].
 """,
         "merge_sys_prompt": """
 Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus allen Abschnitten gesammelten GEO-Befunde zu einem konsistenten Gesamtbericht zusammen.
-- Verwirf triviale Schein-Befunde über Leerzeichen, Zeilenumbrüche oder bloße Zeichensetzung konsequent.
+- Verwirf triviale Schein-Befunde über Leerzeichen, Zeilenumbrüche, HTML-Tags oder bloße Zeichensetzung konsequent.
 - Behalte alle echten inhaltlichen, semantischen und strukturellen GEO-Befunde bei (exakte Duplikate zusammenführen).
 - Erstelle einen flüssigen, GEO-optimierten `komplett_optimierter_text` in sauberem Markdown auf DEUTSCH.
 - Nutze [Platzhalter] für fehlende Fakten/Quellen.
@@ -1011,7 +1014,7 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "default_focus": "All 7 GEO & semantic criteria (substantive)",
         "chunk_sys_prompt": """
 You are an accurate, fair GEO & semantic auditor. Audit the provided HTML section across these 7 substantive GEO criteria:
-1. Entity & semantic clarity (ambiguous pronouns/references, vague terms)
+1. Entity & semantic clarity (named entities, institutions, funds, laws, systems only – NO pronouns like "you" or transitions like "that means")
 2. Direct-answer snippets (inverted pyramid: direct answer upfront)
 3. Fact, metric & precision density (concrete specifics over vague claims)
 4. E-E-A-T & source proximity (evidence, methodology, verifiability)
@@ -1020,14 +1023,14 @@ You are an accurate, fair GEO & semantic auditor. Audit the provided HTML sectio
 7. Semantic HTML hierarchy (logical H2/H3 structure, lists/tables for enumerations)
 
 STRICT ANTI-FALSE-POSITIVE RULES (MANDATORY):
-- NO WHITESPACE OR LINE-BREAK NITPICKING: Do not report alleged missing spaces, extra spaces, missing line breaks, or `<br>`/`<p>` formatting artifacts. `<p>`, `<br>`, `<ul>`, `<li>`, and `<h2>`–`<h6>` already represent proper line and paragraph breaks.
-- DO NOT INVENT ERRORS: If a passage is already clear, precise, and well-structured, return NO finding for it (returning an empty list for a strong section is encouraged).
+- NO WHITESPACE OR HTML-SYNTAX NITPICKING: Do not report alleged missing spaces, extra spaces, missing line breaks, `<br>`/`<p>` artifacts, or broken parser HTML tags.
+- DO NOT INVENT ERRORS: If a passage is already clear, precise, and well-structured, return NO finding for it.
 - Only report genuine semantic, factual, or structural GEO improvements that meaningfully aid AI answer engines.
 - Output strictly in ENGLISH. Do not fabricate statistics or studies; use [brackets].
 """,
         "merge_sys_prompt": """
 You are a managing editor for Generative Engine Optimization (GEO). Merge all section-level GEO findings into one consistent audit report.
-- Strictly discard any trivial findings complaining about spaces, line breaks, or minor punctuation.
+- Strictly discard any trivial findings complaining about spaces, line breaks, HTML tags, or minor punctuation.
 - Retain all genuine semantic, factual, and structural GEO findings (deduplicating exact repeats).
 - Produce a fluent, GEO-optimized `komplett_optimierter_text` in clean Markdown in ENGLISH.
 - Use [brackets] for missing facts/sources.
@@ -1085,12 +1088,19 @@ FALSE_POSITIVE_PATTERNS = re.compile(
     r"\b(leerzeichen|zeilenumbruch|zeilenumbrüche|umbruch|umbrüche|missing space|missing line break|whitespace)\b",
     re.I,
 )
+HTML_NOISE_RE = re.compile(
+    r"(syntaxfehler im html|html-tag|kaputtes tag|</\s*>|strongfehlt|unvollständiges tag)",
+    re.I,
+)
+ENTITY_STOPWORDS = {
+    "du", "ihr", "wir", "ich", "sie", "er", "es", "das heißt", "das heisst", "unser bisheriges system",
+}
 
 
-def ist_whitespace_fehlalarm(stelle: GeoStelle) -> bool:
-    """Sicherheitsnetz: Filtert durchgerutschte Leerzeichen-/Umbruch-Scheinbefunde heraus."""
-    kombi = f"{stelle.warum_problematisch} {stelle.wie_optimieren}"
-    return bool(FALSE_POSITIVE_PATTERNS.search(kombi))
+def ist_fehlalarm(stelle: GeoStelle) -> bool:
+    """Sicherheitsnetz: Filtert Leerzeichen-, Umbruch- und HTML-Tag-Scheinbefunde heraus."""
+    kombi = f"{stelle.original_zitat} {stelle.warum_problematisch} {stelle.wie_optimieren}"
+    return bool(FALSE_POSITIVE_PATTERNS.search(kombi) or HTML_NOISE_RE.search(kombi))
 
 
 def bereinige_dateinamen(titel: str) -> str:
@@ -1117,10 +1127,10 @@ def merge_chunk_findings(chunk_results: List[ChunkAuditFindings]) -> ChunkAuditF
     for res in chunk_results:
         for e in res.entitaeten_semantik_check:
             k = norm_key(e.entitaet_oder_begriff)
-            if k and k not in entities_map:
+            if k and k not in ENTITY_STOPWORDS and k not in entities_map:
                 entities_map[k] = e
         for s in res.optimierungs_stellen:
-            if ist_whitespace_fehlalarm(s):
+            if ist_fehlalarm(s):
                 continue
             k = f"{norm_key(s.original_zitat[:120])}|{norm_key(s.geo_kategorie)}"
             if k not in spots_map:
