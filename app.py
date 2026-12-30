@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from streamlit.errors import StreamlitSecretNotFoundError
 from weasyprint import HTML
 
-MAX_ZEICHEN = 8000
+MAX_ZEICHEN = 800000
 
 # Optional: GitHub-Knowledge-Base als Datenquelle (mit lokalem Fallback)
 GITHUB_GUIDES = {
