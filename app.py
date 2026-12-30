@@ -25,7 +25,7 @@ except Exception:
     WEASYPRINT_AVAILABLE = False
 
 MAX_ZEICHEN = 15000
-CHUNK_SIZE = 2800
+CHUNK_SIZE = 3200
 MAX_CHUNKS = 6
 
 GITHUB_GUIDES = {
@@ -45,6 +45,34 @@ HTML_TAG_RE = re.compile(
 BLOCK_SPLIT_RE = re.compile(
     r"(</(?:p|h[1-6]|ul|ol|table|blockquote|pre)>)\s*",
     flags=re.I,
+)
+
+ALLOWED_FALLBACK_MODELS = [
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+]
+
+EXCLUDED_MODEL_KEYWORDS = (
+    "banana",
+    "tts",
+    "image",
+    "imagen",
+    "veo",
+    "lyria",
+    "audio",
+    "native-audio",
+    "live",
+    "embedding",
+    "robotics",
+    "computer-use",
+    "aqa",
+    "gemma",
+    "learnlm",
+    "thinking",
 )
 
 st.set_page_config(
@@ -717,7 +745,8 @@ UI_TEXT = {
         "err_short": "Bitte mindestens 50 Zeichen Text eingeben (aktuell: {n} Zeichen).",
         "err_long": "Text zu lang",
         "err_url": "URL konnte nicht geladen werden",
-        "err_server": "Gemini-Serverfehler (5xx) nach Retries. Bitte kurz warten oder `gemini-2.5-flash` wählen.",
+        "err_server": "Gemini-Serverfehler (5xx) nach Retries. Bitte kurz warten oder `gemini-2.5-flash-lite` wählen.",
+        "err_quota": "Alle verfügbaren Free-Tier-Textmodelle haben aktuell ihr Rate-Limit (429) erreicht. Bitte ca. 60 Sekunden warten oder bei kürzeren Texten „Exhaustive Chunk-Prüfung“ in der Sidebar deaktivieren.",
         "metric_score": "GEO-Score",
         "metric_spots": "Befunde (gesamt)",
         "metric_chunks": "Geprüfte Chunks",
@@ -725,7 +754,7 @@ UI_TEXT = {
         "download_html": "🌐 HTML-Report herunterladen (PDF-Fallback)",
         "pdf_fallback_info": "WeasyPrint ist in dieser Umgebung nicht verfügbar – Export läuft als HTML.",
         "variance_disclaimer": (
-            "Hinweis: Generative Modelle unterliegen einer gewissen Varianz – "
+            "Hinweis: Generative Modelle unterliegen einer natürlichen Varianz – "
             "für reproduzierbare Vergleiche empfiehlt sich ein zweiter Audit-Lauf als Diff-Check."
         ),
         "tabs": ["Entitäten", "Textstellen", "Bausteine", "Master-Text (HTML & Markdown)"],
@@ -800,7 +829,8 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "err_short": "Please enter at least 50 characters of text (currently: {n}).",
         "err_long": "Text too long",
         "err_url": "Failed to fetch URL",
-        "err_server": "Gemini server error (5xx) after retries. Please wait a moment or select `gemini-2.5-flash`.",
+        "err_server": "Gemini server error (5xx) after retries. Please wait a moment or select `gemini-2.5-flash-lite`.",
+        "err_quota": "All available Free Tier text models hit a 429 rate/quota limit. Please wait ~60 seconds or uncheck 'Exhaustive chunk audit' in the sidebar for shorter texts.",
         "metric_score": "GEO Score",
         "metric_spots": "Total findings",
         "metric_chunks": "Chunks audited",
@@ -900,7 +930,7 @@ class GeoAuditReport(BaseModel):
 
 
 # ==============================================================================
-# 5. HILFSFUNKTIONEN, FILTERUNG, DEDUPLIZIERUNG & EXPORT
+# 5. HILFSFUNKTIONEN, FILTERUNG, QUOTA-FALLBACK & EXPORT
 # ==============================================================================
 FALSE_POSITIVE_PATTERNS = re.compile(
     r"\b(leerzeichen|zeilenumbruch|zeilenumbrüche|umbruch|umbrüche|missing space|missing line break|whitespace)\b",
@@ -959,23 +989,20 @@ def merge_chunk_findings(chunk_results: List[ChunkAuditFindings]) -> ChunkAuditF
 
 
 def _list_fallback_models(client: genai.Client, current_model: str) -> List[str]:
-    candidates = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-pro",
-        "gemini-2.0-flash",
-    ]
-    ordered = [c for c in candidates if c != current_model]
+    """Liefert ausschließlich reine Text-Gemini-Modelle (keine Bild/Audio/Banana-Modelle)."""
+    ordered = [c for c in ALLOWED_FALLBACK_MODELS if c != current_model]
     try:
         for m in client.models.list():
             name = getattr(m, "name", "")
             actions = getattr(m, "supported_actions", []) or []
-            if "generateContent" in actions and "gemini" in name.lower():
+            if "generateContent" in actions and name.startswith("models/gemini-"):
                 kurz = name.replace("models/", "")
+                kurz_lower = kurz.lower()
                 if (
                     kurz != current_model
                     and kurz not in ordered
-                    and not any(x in kurz for x in ("tts", "image", "embedding", "robotics", "computer-use"))
+                    and ("flash" in kurz_lower)
+                    and not any(bad in kurz_lower for bad in EXCLUDED_MODEL_KEYWORDS)
                 ):
                     ordered.append(kurz)
     except Exception:
@@ -1000,7 +1027,11 @@ def call_gemini_structured(
     schema,
     max_tokens: int = 8192,
 ):
-    models_to_try = [model_name] + _list_fallback_models(client, model_name)
+    clean_primary = model_name.strip()
+    if not clean_primary or any(bad in clean_primary.lower() for bad in EXCLUDED_MODEL_KEYWORDS):
+        clean_primary = "gemini-2.5-flash-lite"
+
+    models_to_try = [clean_primary] + _list_fallback_models(client, clean_primary)
     last_error = None
 
     for active_model in models_to_try:
@@ -1019,13 +1050,34 @@ def call_gemini_structured(
             except errors.ServerError as err:
                 last_error = err
                 if attempt < 2:
-                    time.sleep(1.5 * (2**attempt))
+                    time.sleep(2.0 * (2**attempt))
                     continue
             except errors.ClientError as err:
                 last_error = err
                 err_str = str(err).lower()
-                if any(k in err_str for k in ("404", "not_found", "not found", "not supported", "invalid")):
+                status_code = getattr(err, "code", None)
+
+                # Modell existiert nicht oder unterstützt kein JSON-Schema -> sofort nächstes Modell
+                if status_code == 404 or any(
+                    k in err_str
+                    for k in ("404", "not_found", "not found", "not supported", "invalid argument")
+                ):
                     break
+
+                # 429 Quota / Rate-Limit -> auf nächstes verfügbares Flash-Modell ausweichen
+                if status_code == 429 or "429" in err_str or "resource_exhausted" in err_str:
+                    if (
+                        "limit: 0" in err_str
+                        or "perday" in err_str
+                        or "per_day" in err_str
+                        or "requests per day" in err_str
+                    ):
+                        break
+                    if attempt == 0:
+                        time.sleep(4.0)
+                        continue
+                    break
+
                 raise
             except Exception as err:
                 last_error = err
@@ -1201,7 +1253,7 @@ with st.sidebar:
     use_gh_playbook = st.checkbox(t["use_gh_label"], value=True)
     exhaustive_chunks = st.checkbox(t["exhaustive_label"], value=True)
     modell_name = (
-        st.text_input(t["model_label"], value="gemini-2.5-flash")
+        st.text_input(t["model_label"], value="gemini-2.5-flash-lite")
         .replace("models/", "")
         .strip()
     )
@@ -1313,6 +1365,10 @@ if start_clicked:
                 (idx - 1) / (len(html_chunks) + 1),
                 text=t["spinner_chunk"].format(idx=idx, total=len(html_chunks)),
             )
+            # Kurze Pause zwischen Chunks schont das Minuten-Rate-Limit (RPM) im Free Tier
+            if idx > 1:
+                time.sleep(1.2)
+
             chunk_prompt = f"""
 SECTION: {idx} of {len(html_chunks)}
 OUTPUT_LANGUAGE: {lang_choice}
@@ -1366,6 +1422,13 @@ ORIGINAL_HTML:
     except errors.ServerError:
         progress.empty()
         st.error(t["err_server"])
+        st.stop()
+    except errors.ClientError as exc:
+        progress.empty()
+        if getattr(exc, "code", None) == 429 or "429" in str(exc) or "RESOURCE_EXHAUSTED" in str(exc):
+            st.error(t["err_quota"])
+        else:
+            st.error(f"API-Fehler während der Prüfung: {exc}")
         st.stop()
     except Exception as exc:
         progress.empty()
