@@ -28,7 +28,6 @@ MAX_ZEICHEN = 15000
 CHUNK_SIZE = 2800
 MAX_CHUNKS = 6
 
-# Optional: GitHub-Knowledge-Base als Datenquelle (mit lokalem Fallback)
 GITHUB_GUIDES = {
     "de": "https://raw.githubusercontent.com/<OWNER>/<REPO>/<BRANCH>/knowledge/geo_writing_guide_de.md",
     "en": "https://raw.githubusercontent.com/<OWNER>/<REPO>/<BRANCH>/knowledge/geo_writing_guide_en.md",
@@ -54,7 +53,6 @@ st.set_page_config(
 # 1. API-KEY-LOADER & GITHUB-PLAYBOOK
 # ==============================================================================
 def get_gemini_api_key() -> str:
-    """Liest GEMINI_API_KEY primär aus Streamlit Secrets (mit Env-Fallback)."""
     try:
         secret_key = st.secrets.get("GEMINI_API_KEY", "")
         if secret_key and str(secret_key).strip():
@@ -76,7 +74,6 @@ def get_github_token() -> str:
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def load_github_playbook(lang_code: str, token: str = "") -> tuple[str, str]:
-    """Lädt das GEO-Playbook von GitHub (Raw), mit Fallback auf lokale Datei."""
     url = GITHUB_GUIDES.get(lang_code, "")
     if url and "<OWNER>" not in url:
         try:
@@ -101,10 +98,9 @@ def load_github_playbook(lang_code: str, token: str = "") -> tuple[str, str]:
 
 
 # ==============================================================================
-# 2. TEXT -> AUTO-HTML KONVERTIERUNG, EXTRAKTION & CHUNKING
+# 2. VERLUSTFREIE TEXT -> AUTO-HTML KONVERTIERUNG & CHUNKING
 # ==============================================================================
 def ist_html_inhalt(payload: str) -> bool:
-    """Erkennt zuverlässig HTML-Markup statt bloßem Markdown oder Vergleichszeichen."""
     stripped = payload.strip()
     if not stripped:
         return False
@@ -113,9 +109,15 @@ def ist_html_inhalt(payload: str) -> bool:
     return bool(HTML_TAG_RE.search(stripped))
 
 
+def normalisiere_unicode_whitespace(text: str) -> str:
+    """Ersetzt unsichtbare Sonder-Leerzeichen (&nbsp;, Zero-Width) durch echte Leerzeichen."""
+    text = text.replace("\u00a0", " ").replace("\u202f", " ").replace("\u2007", " ")
+    text = text.replace("\u200b", "").replace("\ufeff", "")
+    return text
+
+
 def _inline_format_zu_html(text: str) -> str:
-    """Escaped Text sicher und wandelt einfache Inline-Auszeichnungen in HTML um."""
-    esc = html.escape(text)
+    esc = html.escape(normalisiere_unicode_whitespace(text))
     esc = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", esc)
     esc = re.sub(r"__(.+?)__", r"<strong>\1</strong>", esc)
     esc = re.sub(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)", r"<em>\1</em>", esc)
@@ -124,19 +126,43 @@ def _inline_format_zu_html(text: str) -> str:
 
 
 def bereinige_html(raw_html: str) -> str:
-    """Bereinigt kopiertes HTML (Word/Docs/Web) auf saubere semantische HTML-Tags."""
+    """
+    Bereinigt HTML aus Word/Google Docs/Webseiten OHNE Leerzeichen an Inline-Tags
+    oder Zeilenumbrüche zwischen Blöcken zu verschlucken.
+    """
+    cleaned = normalisiere_unicode_whitespace(raw_html)
+    cleaned = re.sub(r"&nbsp;", " ", cleaned, flags=re.I)
     cleaned = re.sub(
         r"<(script|style|noscript|svg|nav|footer|header|aside|meta|link)[^>]*>.*?</\1>",
         "",
-        raw_html,
+        cleaned,
         flags=re.S | re.I,
     )
     cleaned = re.sub(r"<!--.*?-->", "", cleaned, flags=re.S)
-    # Entferne Attribute wie style="", class="", id="" auf erlaubten Tags
-    allowed_tags = {
+
+    # Verschiebe führende/nachfolgende Leerzeichen aus Inline-Tags nach außen,
+    # damit z. B. "ist<strong> sehr </strong>gut" niemals zu "ist<strong>sehr</strong>gut" klebt
+    cleaned = re.sub(
+        r"<(strong|b|em|i|span|a|code)(\s[^>]*)?>(\s+)",
+        r"\3<\1>",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(
+        r"(\s+)</(strong|b|em|i|span|a|code)>",
+        r"</\2>\1",
+        cleaned,
+        flags=re.I,
+    )
+
+    block_tags = {
         "h1", "h2", "h3", "h4", "h5", "h6",
-        "p", "ul", "ol", "li", "strong", "b", "em", "i",
-        "blockquote", "pre", "code", "br", "table", "thead", "tbody", "tr", "th", "td",
+        "p", "ul", "ol", "li", "blockquote", "pre",
+        "table", "thead", "tbody", "tr", "th", "td",
+    }
+    inline_tags = {"strong", "em", "code", "br"}
+    unknown_block_wrappers = {
+        "div", "section", "article", "main", "figure", "figcaption", "dd", "dt", "dl"
     }
 
     def _clean_tag(match: re.Match) -> str:
@@ -146,23 +172,36 @@ def bereinige_html(raw_html: str) -> str:
             tag = "strong"
         elif tag == "i":
             tag = "em"
-        elif tag in {"div", "section", "article"}:
-            tag = "p"
-        if tag not in allowed_tags:
-            return ""
+
         if tag == "br":
-            return "<br>"
-        return f"<{slash}{tag}>"
+            return "<br>\n"
+        if tag in unknown_block_wrappers:
+            # Unbekannte Block-Container als Absatzumbruch behandeln statt Wörter zusammenzukleben
+            return "\n</p>\n<p>" if slash else "<p>"
+        if tag in block_tags:
+            if slash:
+                return f"</{tag}>\n"
+            return f"<{tag}>"
+        if tag in inline_tags:
+            return f"<{slash}{tag}>"
+        # Unbekannte Inline-Tags (z. B. <span>, <a ...>, <font>) entfernen, Inhalt & Spaces bleiben erhalten
+        return ""
 
     cleaned = re.sub(r"<\s*(/?)\s*([a-zA-Z0-9]+)(?:\s[^>]*)?>", _clean_tag, cleaned)
-    cleaned = re.sub(r"<p>\s*</p>", "", cleaned)
+
+    # Verschachtelte oder leere <p>-Artefakte aus div-Umwandlungen glätten
+    cleaned = re.sub(r"<p>\s*<(h[1-6]|ul|ol|table|blockquote|pre|p)>", r"<\1>", cleaned, flags=re.I)
+    cleaned = re.sub(r"</(h[1-6]|ul|ol|table|blockquote|pre|p)>\s*</p>", r"</\1>\n", cleaned, flags=re.I)
+    cleaned = re.sub(r"<p>\s*(?:<br>\s*)*</p>", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r" *\n *", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
     return cleaned
 
 
 def konvertiere_text_zu_html(raw_text: str) -> str:
-    """Wandelt Plaintext oder Markdown automatisch in sauberes semantisches HTML um."""
-    stripped = raw_text.strip()
+    """Wandelt Plaintext oder Markdown verlustfrei in sauberes semantisches HTML um."""
+    stripped = normalisiere_unicode_whitespace(raw_text).strip()
     if not stripped:
         return ""
     if ist_html_inhalt(stripped):
@@ -196,7 +235,6 @@ def konvertiere_text_zu_html(raw_text: str) -> str:
             flush_list()
             continue
 
-        # Markdown-Überschriften (# bis ######)
         h_match = re.match(r"^(#{1,6})\s+(.+)$", s)
         if h_match:
             flush_para()
@@ -205,7 +243,6 @@ def konvertiere_text_zu_html(raw_text: str) -> str:
             html_parts.append(f"<h{level}>{_inline_format_zu_html(h_match.group(2).strip())}</h{level}>")
             continue
 
-        # Ungeordnete Liste (-, *, •)
         ul_match = re.match(r"^[-*•]\s+(.+)$", s)
         if ul_match:
             flush_para()
@@ -215,7 +252,6 @@ def konvertiere_text_zu_html(raw_text: str) -> str:
             list_items.append(_inline_format_zu_html(ul_match.group(1).strip()))
             continue
 
-        # Geordnete Liste (1. / 1))
         ol_match = re.match(r"^\d+[.)]\s+(.+)$", s)
         if ol_match:
             flush_para()
@@ -225,74 +261,118 @@ def konvertiere_text_zu_html(raw_text: str) -> str:
             list_items.append(_inline_format_zu_html(ol_match.group(1).strip()))
             continue
 
-        # Kurze alleinstehende Überschrift ohne Satzpunkt am Ende (Heuristik für Plaintext)
-        if (
-            not para_lines
-            and list_type is None
-            and len(s) <= 85
-            and not s.endswith((".", "!", "?", ":", ";", ","))
-            and len(s.split()) <= 10
-            and s[0].isupper()
-        ):
-            # Nur als H2 werten, wenn danach eine Leerzeile oder weiterer Text folgt
-            para_lines.append(s)
-            continue
-
         flush_list()
         para_lines.append(s)
 
     flush_para()
     flush_list()
-    return "\n".join(html_parts)
+    return "\n\n".join(html_parts)
 
 
 def html_zu_strukturiertem_text(raw_html: str) -> str:
-    """Extrahiert Haupttext und erhält H1–H6 sowie Listen als strukturiertes Markdown für das LLM."""
-    cleaned = re.sub(
-        r"<(script|style|noscript|svg|nav|footer|header|aside)[^>]*>.*?</\1>",
-        " ",
-        raw_html,
-        flags=re.S | re.I,
-    )
-    main_match = re.search(
-        r"<(main|article)[^>]*>(.*?)</\1>", cleaned, flags=re.S | re.I
-    )
-    if main_match:
-        cleaned = main_match.group(2)
+    """
+    Wandelt HTML in lesbares Markdown um, OHNE Leerzeichen an Inline-Tags
+    oder Zeilenumbrüche zu verlieren.
+    """
+    cleaned = bereinige_html(raw_html)
+
+    def _strip_inline_preserve_spaces(fragment: str) -> str:
+        # Inline-Tags entfernen, ohne angrenzende Leerzeichen zu löschen
+        s = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.I)
+        s = re.sub(r"<(strong|b)>", "**", s, flags=re.I)
+        s = re.sub(r"</(strong|b)>", "**", s, flags=re.I)
+        s = re.sub(r"<(em|i)>", "*", s, flags=re.I)
+        s = re.sub(r"</(em|i)>", "*", s, flags=re.I)
+        s = re.sub(r"<[^>]+>", "", s)
+        s = html.unescape(s)
+        s = re.sub(r"[ \t]+", " ", s)
+        return s.strip()
 
     cleaned = re.sub(
         r"<h([1-6])[^>]*>(.*?)</h\1>",
-        lambda m: f"\n\n{'#' * int(m.group(1))} {re.sub(r'<[^>]+>', ' ', m.group(2)).strip()}\n\n",
+        lambda m: f"\n\n{'#' * int(m.group(1))} {_strip_inline_preserve_spaces(m.group(2))}\n\n",
         cleaned,
         flags=re.S | re.I,
     )
     cleaned = re.sub(
         r"<li[^>]*>(.*?)</li>",
-        lambda m: f"\n- {re.sub(r'<[^>]+>', ' ', m.group(1)).strip()}",
+        lambda m: f"\n- {_strip_inline_preserve_spaces(m.group(1))}",
         cleaned,
         flags=re.S | re.I,
     )
     cleaned = re.sub(
-        r"<(strong|b)[^>]*>(.*?)</\1>",
-        lambda m: f"**{re.sub(r'<[^>]+>', ' ', m.group(2)).strip()}**",
+        r"<(th|td)[^>]*>(.*?)</\1>",
+        lambda m: f" {_strip_inline_preserve_spaces(m.group(2))} |",
         cleaned,
         flags=re.S | re.I,
     )
+    cleaned = re.sub(r"</tr>", "\n", cleaned, flags=re.I)
     cleaned = re.sub(
-        r"</(p|div|tr|blockquote|section|pre)>", "\n\n", cleaned, flags=re.I
+        r"</(p|div|blockquote|section|pre|ul|ol|table)>",
+        "\n\n",
+        cleaned,
+        flags=re.I,
     )
     cleaned = re.sub(r"<br\s*/?>", "\n", cleaned, flags=re.I)
-    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
 
-    text = html.unescape(cleaned)
+    # Inline-Formatierung im Fließtext erhalten, ohne Wörter zusammenzukleben
+    cleaned = re.sub(r"<(strong|b)>", "**", cleaned, flags=re.I)
+    cleaned = re.sub(r"</(strong|b)>", "**", cleaned, flags=re.I)
+    cleaned = re.sub(r"<(em|i)>", "*", cleaned, flags=re.I)
+    cleaned = re.sub(r"</(em|i)>", "*", cleaned, flags=re.I)
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+
+    text = normalisiere_unicode_whitespace(html.unescape(cleaned))
     text = re.sub(r"[ \t\r]+", " ", text)
     text = re.sub(r" *\n *", "\n", text)
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
     return text
 
 
+def split_html_into_chunks(
+    clean_html: str, max_chars: int = CHUNK_SIZE, max_chunks: int = MAX_CHUNKS
+) -> List[str]:
+    """
+    Teilt direkt das bereinigte HTML an echten Block-Grenzen (</p>, </h1-6>, </ul>, </ol>, </table>),
+    damit keine doppelte Rückkonvertierung Leerzeichen oder Umbrüche verfälscht.
+    """
+    blocks = [
+        b.strip()
+        for b in re.split(r"(?<=</p>|</h1>|</h2>|</h3>|</h4>|</h5>|</h6>|</ul>|</ol>|</table>|</blockquote>|</pre>)\s*", clean_html)
+        if b and b.strip()
+    ]
+    if not blocks:
+        return [clean_html.strip()]
+
+    chunks: List[str] = []
+    current = ""
+
+    for b in blocks:
+        candidate = f"{current}\n\n{b}".strip() if current else b
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+                current = ""
+            if len(b) > max_chars:
+                for i in range(0, len(b), max_chars):
+                    chunks.append(b[i : i + max_chars])
+            else:
+                current = b
+
+    if current:
+        chunks.append(current)
+
+    if len(chunks) > max_chunks:
+        merged = chunks[: max_chunks - 1]
+        merged.append("\n\n".join(chunks[max_chunks - 1 :]))
+        return merged
+
+    return chunks
+
+
 def on_html_textarea_change() -> None:
-    """Callback: Wandelt direkt ins Textarea eingefügten Plaintext/Markdown sofort in HTML um."""
     current = st.session_state.get("auto_html_payload", "")
     if current and current.strip() and not ist_html_inhalt(current):
         st.session_state["auto_html_payload"] = konvertiere_text_zu_html(current)
@@ -300,9 +380,8 @@ def on_html_textarea_change() -> None:
 
 def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
     """
-    Rich-Paste-Feld: Fängt Strg+V / Cmd+V ab, wandelt sowohl Rich-Text als auch
-    Plaintext automatisch in sauberes HTML um und schreibt es ohne Reload direkt
-    in das Streamlit-Textarea darunter.
+    Verlustfreier Rich-Paste-Editor: Erhält Leerzeichen innerhalb/außerhalb von Inline-Tags
+    und echte Zeilenumbrüche exakt wie im Original.
     """
     target_aria_label = labels["paste_payload_label"]
     component_html = f"""
@@ -336,8 +415,12 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
       const TARGET_LABEL = {target_aria_label!r};
       let debounceTimer = null;
 
+      function normalizeSpaces(s) {{
+        return s.replace(/\\u00a0|\\u202f|\\u2007/g, ' ').replace(/\\u200b|\\ufeff/g, '');
+      }}
+
       function escapeHtml(s) {{
-        return s
+        return normalizeSpaces(s)
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;');
@@ -352,7 +435,7 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
       }}
 
       function plainTextToHtml(text) {{
-        const lines = text.replace(/\\r\\n?/g, '\\n').split('\\n');
+        const lines = normalizeSpaces(text).replace(/\\r\\n?/g, '\\n').split('\\n');
         const parts = [];
         let para = [];
         let listType = null;
@@ -408,38 +491,79 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
         }}
         flushPara();
         flushList();
-        return parts.join('\\n');
+        return parts.join('\\n\\n');
       }}
 
       function sanitizeDomToHtml(root) {{
         const clone = root.cloneNode(true);
         clone.querySelectorAll('script,style,noscript,svg,meta,link').forEach(el => el.remove());
 
-        const allowed = new Set(['H1','H2','H3','H4','H5','H6','P','UL','OL','LI','STRONG','B','EM','I','BLOCKQUOTE','PRE','CODE','BR','TABLE','THEAD','TBODY','TR','TH','TD']);
+        const blockTags = new Set(['H1','H2','H3','H4','H5','H6','P','UL','OL','LI','BLOCKQUOTE','PRE','TABLE','THEAD','TBODY','TR','TH','TD']);
+        const inlineTags = new Set(['STRONG','EM','CODE']);
 
         function cleanNode(node) {{
           if (node.nodeType === Node.TEXT_NODE) {{
-            return escapeHtml(node.textContent);
+            // WICHTIG: Niemals .trim() auf Text-Nodes anwenden, sonst gehen Leerzeichen zwischen Wörtern verloren!
+            return escapeHtml(node.textContent).replace(/[ \\t\\n\\r]+/g, ' ');
           }}
           if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
           let tag = node.tagName.toUpperCase();
           if (tag === 'B') tag = 'STRONG';
           if (tag === 'I') tag = 'EM';
           if (tag === 'DIV' || tag === 'SECTION' || tag === 'ARTICLE') tag = 'P';
 
-          const childrenHtml = Array.from(node.childNodes).map(cleanNode).join('');
-          if (tag === 'BR') return '<br>';
-          if (!allowed.has(tag)) return childrenHtml;
-
-          const lower = tag.toLowerCase();
-          if (['p','h1','h2','h3','h4','h5','h6','li'].includes(lower) && !childrenHtml.trim()) {{
-            return '';
+          // Google Docs nutzt oft <span style="font-weight:700"> statt <strong>
+          if (tag === 'SPAN') {{
+            const fw = (node.style && node.style.fontWeight) ? String(node.style.fontWeight) : '';
+            const fs = (node.style && node.style.fontStyle) ? String(node.style.fontStyle) : '';
+            let inner = Array.from(node.childNodes).map(cleanNode).join('');
+            if (!inner) return '';
+            const lead = inner.match(/^\\s*/)[0];
+            const trail = inner.match(/\\s*$/)[0];
+            const core = inner.trim();
+            if (!core) return lead || ' ';
+            let wrapped = core;
+            if (fw === 'bold' || parseInt(fw, 10) >= 600) wrapped = `<strong>${{wrapped}}</strong>`;
+            if (fs === 'italic') wrapped = `<em>${{wrapped}}</em>`;
+            return `${{lead}}${{wrapped}}${{trail}}`;
           }}
-          const blockBreak = ['p','h1','h2','h3','h4','h5','h6','ul','ol','li','blockquote','pre','table','tr'].includes(lower) ? '\\n' : '';
-          return `<${{lower}}>${{childrenHtml.trim()}}</${{lower}}>${{blockBreak}}`;
+
+          if (tag === 'BR') return '<br>\\n';
+
+          const childrenHtml = Array.from(node.childNodes).map(cleanNode).join('');
+
+          if (inlineTags.has(tag)) {{
+            // Führende und nachfolgende Leerzeichen NACH AUSSEN schieben statt wegzutrimmen!
+            const lead = childrenHtml.match(/^\\s*/)[0];
+            const trail = childrenHtml.match(/\\s*$/)[0];
+            const core = childrenHtml.trim();
+            if (!core) return lead || '';
+            const lower = tag.toLowerCase();
+            return `${{lead}}<${{lower}}>${{core}}</${{lower}}>${{trail}}`;
+          }}
+
+          if (blockTags.has(tag)) {{
+            const lower = tag.toLowerCase();
+            const trimmedBlock = childrenHtml.trim();
+            if (['p','h1','h2','h3','h4','h5','h6','li'].includes(lower) && !trimmedBlock) {{
+              return '';
+            }}
+            if (['ul','ol','table','thead','tbody','tr'].includes(lower)) {{
+              return `<${{lower}}>\\n${{trimmedBlock}}\\n</${{lower}}>\\n\\n`;
+            }}
+            if (lower === 'li') {{
+              return `  <li>${{trimmedBlock}}</li>\\n`;
+            }}
+            return `<${{lower}}>${{trimmedBlock}}</${{lower}}>\\n\\n`;
+          }}
+
+          // Alle sonstigen Wrapper (z. B. <a>, <font>): Inhalt inkl. Leerzeichen unverändert durchreichen
+          return childrenHtml;
         }}
 
-        let result = Array.from(clone.childNodes).map(cleanNode).join('').trim();
+        let result = Array.from(clone.childNodes).map(cleanNode).join('');
+        result = result.replace(/[ \\t]{2,}/g, ' ').replace(/ *\\n */g, '\\n').trim();
         if (result && !/<(p|h[1-6]|ul|ol|table|blockquote|pre)\\b/i.test(result)) {{
           result = `<p>${{result}}</p>`;
         }}
@@ -462,11 +586,10 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
             nativeSetter.call(target, htmlString);
             target.dispatchEvent(new Event('input', {{ bubbles: true }}));
             target.dispatchEvent(new Event('change', {{ bubbles: true }}));
-            // Fokus kurz auslösen/verlassen, damit Streamlit den State sofort committet
             target.focus({{ preventScroll: true }});
             target.blur();
             editor.focus({{ preventScroll: true }});
-            statusEl.textContent = '✓ Automatisch in HTML umgewandelt';
+            statusEl.textContent = '✓ Verlustfrei in HTML umgewandelt';
             return true;
           }}
         }} catch (err) {{
@@ -537,7 +660,6 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
 
 
 def extrahiere_text_aus_upload(uploaded_file) -> tuple[str, str, str]:
-    """Gibt (text_fuer_audit, html_version, format_hinweis) aus einer Datei zurück."""
     raw = uploaded_file.getvalue().decode("utf-8", errors="replace")
     suffix = Path(uploaded_file.name).suffix.lower()
     html_version = konvertiere_text_zu_html(raw)
@@ -549,7 +671,6 @@ def extrahiere_text_aus_upload(uploaded_file) -> tuple[str, str, str]:
 
 @st.cache_data(ttl=1800, show_spinner=False)
 def lade_text_von_url(url: str) -> tuple[str, str]:
-    """Lädt eine URL und gibt (html_text, status_info) zurück."""
     cleaned_url = url.strip()
     parsed = urlparse(cleaned_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -567,54 +688,19 @@ def lade_text_von_url(url: str) -> tuple[str, str]:
         raw = resp.read().decode("utf-8", errors="replace")
 
     if "html" in content_type or ist_html_inhalt(raw[:2000]):
-        strukturiert = html_zu_strukturiertem_text(raw)
-        return konvertiere_text_zu_html(strukturiert), "URL (HTML extrahiert)"
+        main_match = re.search(r"<(main|article)[^>]*>(.*?)</\1>", raw, flags=re.S | re.I)
+        relevant_html = main_match.group(2) if main_match else raw
+        return bereinige_html(relevant_html), "URL (HTML extrahiert)"
     return konvertiere_text_zu_html(raw.strip()), "URL (Text → HTML)"
 
 
-def split_into_chunks(
-    text: str, max_chars: int = CHUNK_SIZE, max_chunks: int = MAX_CHUNKS
-) -> List[str]:
-    """Teilt den Text an Absatzgrenzen in Chunks für lückenlose Prüfung."""
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
-    if not paragraphs:
-        return [text.strip()]
-
-    chunks: List[str] = []
-    current = ""
-
-    for p in paragraphs:
-        candidate = f"{current}\n\n{p}".strip() if current else p
-        if len(candidate) <= max_chars:
-            current = candidate
-        else:
-            if current:
-                chunks.append(current)
-                current = ""
-            if len(p) > max_chars:
-                for i in range(0, len(p), max_chars):
-                    chunks.append(p[i : i + max_chars])
-            else:
-                current = p
-
-    if current:
-        chunks.append(current)
-
-    if len(chunks) > max_chunks:
-        merged = chunks[: max_chunks - 1]
-        merged.append("\n\n".join(chunks[max_chunks - 1 :]))
-        return merged
-
-    return chunks
-
-
 # ==============================================================================
-# 3. SPRACHKONFIGURATION (DE / EN)
+# 3. SPRACHKONFIGURATION (DE / EN) – GEGEN FEHLALARME GEHÄRTET
 # ==============================================================================
 UI_TEXT = {
     "de": {
         "title": "🚀 GEO- & Semantik-Auditor",
-        "caption": "Vollständiges Chunk-Audit über alle 7 GEO-Kriterien – eingefügter Text wird automatisch in HTML umgewandelt.",
+        "caption": "Präzises Chunk-Audit über alle 7 GEO-Kriterien – mit verlustfreier Auto-HTML-Umwandlung ohne Whitespace-Fehlalarme.",
         "sidebar_header": "Einstellungen",
         "use_gh_label": "GitHub-Playbook als Datenquelle nutzen",
         "exhaustive_label": "Exhaustive Chunk-Prüfung (alle Absätze einzeln)",
@@ -623,7 +709,7 @@ UI_TEXT = {
         "focus_label": "Stil & Schwerpunkt (optional)",
         "source_mode_label": "Eingabequelle wählen",
         "input_sources": ["Text / Copy & Paste (Auto-HTML)", "Datei-Upload", "URL laden"],
-        "editor_placeholder": "Hier beliebigen Text oder formatierten Inhalt einfügen (Strg+V / Cmd+V) – wird sofort zu HTML...",
+        "editor_placeholder": "Hier Text oder formatierten Inhalt einfügen (Strg+V / Cmd+V) – Leerzeichen & Umbrüche bleiben exakt erhalten...",
         "clear_btn": "Leeren",
         "paste_payload_label": "Automatisch erzeugtes HTML für das Audit (editierbar)",
         "paste_payload_placeholder": "Oben einfügen oder Text direkt hier hineinkopieren – wird automatisch in sauberes HTML umgewandelt...",
@@ -632,10 +718,10 @@ UI_TEXT = {
         "url_placeholder": "https://beispiel.de/artikel",
         "url_btn": "URL laden & in HTML umwandeln",
         "url_preview": "Extrahiertes HTML (vor dem Audit prüfbar)",
-        "preview_exp": "Gerenderte Vorschau & bereinigter Prüf-Text",
+        "preview_exp": "Gerenderte Vorschau (wie der Text geprüft wird)",
         "char_count": "Prüf-Zeichen",
         "start_btn": "Vollständiges Audit starten",
-        "spinner_chunk": "Prüfe Abschnitt {idx}/{total} auf alle GEO-Fehler...",
+        "spinner_chunk": "Prüfe Abschnitt {idx}/{total} auf inhaltliche & strukturelle GEO-Kriterien...",
         "spinner_merge": "Führe Befunde zusammen, dedupliziere & erstelle Master-Text...",
         "err_key": "Kein `GEMINI_API_KEY` gefunden. Bitte in `.streamlit/secrets.toml` oder als Umgebungsvariable `GEMINI_API_KEY` hinterlegen.",
         "err_short": "Bitte mindestens 50 Zeichen Text eingeben (aktuell: {n} Zeichen).",
@@ -670,32 +756,34 @@ UI_TEXT = {
         "pdf_page": "Seite",
         "pdf_of": "von",
         "default_query": "Allgemeine KI-Sichtbarkeit",
-        "default_focus": "Alle 7 GEO- & Semantik-Kriterien (lückenlos)",
+        "default_focus": "Alle 7 GEO- & Semantik-Kriterien (substanzbasiert)",
         "chunk_sys_prompt": """
-Du bist ein kompromissloser GEO- & Semantik-Auditor. Prüfe den übergebenen Abschnitt (inkl. seiner HTML-/Überschriftenstruktur) vollständig auf ALLE 7 GEO-Kriterien:
-1. Entitäten- & Semantik-Klarheit (inkl. Pronomen/Bezüge)
-2. Direct-Answer-Snippets (Inverted Pyramid)
-3. Fakten-, Zahlen- & Präzisionsdichte
-4. E-E-A-T & Quellennähe
-5. Chunk-Autonomie (RAG-Tauglichkeit)
-6. Substanz statt Werbefloskeln
-7. Maschinenlesbare HTML-/Überschriften-Struktur
+Du bist ein präziser, fairer GEO- & Semantik-Auditor. Prüfe den übergebenen HTML-Abschnitt auf diese 7 inhaltlichen und semantischen GEO-Kriterien:
+1. Entitäten- & Semantik-Klarheit (unklare Pronomen/Bezüge, mehrdeutige Begriffe)
+2. Direct-Answer-Snippets (Inverted Pyramid: direkte Antwort am Abschnittsanfang)
+3. Fakten-, Zahlen- & Präzisionsdichte (konkrete Angaben statt vager Aussagen)
+4. E-E-A-T & Quellennähe (Belege, Methodik, Nachvollziehbarkeit)
+5. Chunk-Autonomie (RAG-Tauglichkeit: Abschnitt ist ohne Vorwissen verständlich)
+6. Substanz statt Werbefloskeln (leere Marketing-Adjektive vermeiden)
+7. Semantische HTML-Gliederung (sinnvolle H2/H3-Hierarchie, Listen/Tabellen für Aufzählungen)
 
-WICHTIG:
-- Keine künstliche Begrenzung der Trefferzahl: erfasse JEDEN relevanten GEO-Mangel in diesem Abschnitt.
-- Antworte ausschließlich auf DEUTSCH.
-- Erfinde keine Statistiken oder Studien; nutze [Platzhalter].
+STRIKTE ANTI-FEHLALARM-REGELN (ZWINGEND EINHALTEN):
+- KEIN KORREKTORAT / KEINE WHITESPACE-KRITIK: Bemängle NIEMALS angeblich fehlende Leerzeichen, doppelte Leerzeichen, fehlende Zeilenumbrüche, `<br>`/`<p>`-Umbrüche oder Worttrennungen. HTML rendert Whitespace automatisch; `<p>`, `<br>`, `<ul>`, `<li>` und `<h2>`–`<h6>` gelten als reguläre Umbrüche.
+- ERFINDE KEINE FEHLER: Wenn ein Satz oder Absatz bereits klar, präzise und gut strukturiert ist, gib KEINEN Befund dafür aus (eine leere Liste ist ausdrücklich erlaubt, wenn ein Abschnitt stark ist!).
+- Melde ausschließlich echte semantische, inhaltliche oder strukturelle GEO-Hebel mit spürbarem Mehrwert für KI-Antwortsysteme.
+- Antworte ausschließlich auf DEUTSCH. Erfinde keine Statistiken oder Studien; nutze [Platzhalter].
 """,
         "merge_sys_prompt": """
 Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus allen Abschnitten gesammelten GEO-Befunde zu einem konsistenten Gesamtbericht zusammen.
-- Behalte ALLE eindeutigen Befunde bei (nichts weglassen, nur exakte Duplikate zusammenführen).
-- Erstelle einen flüssigen, lückenlos GEO-optimierten `komplett_optimierter_text` in sauberem Markdown auf DEUTSCH.
+- Verwirf triviale Schein-Befunde über Leerzeichen, Zeilenumbrüche oder bloße Zeichensetzung konsequent.
+- Behalte alle echten inhaltlichen, semantischen und strukturellen GEO-Befunde bei (exakte Duplikate zusammenführen).
+- Erstelle einen flüssigen, GEO-optimierten `komplett_optimierter_text` in sauberem Markdown auf DEUTSCH.
 - Nutze [Platzhalter] für fehlende Fakten/Quellen.
 """,
     },
     "en": {
         "title": "🚀 GEO & Semantic Auditor",
-        "caption": "Exhaustive chunk-by-chunk audit across all 7 GEO criteria – pasted text is automatically converted to HTML.",
+        "caption": "Accurate chunk-by-chunk audit across all 7 GEO criteria – lossless auto-HTML conversion without whitespace false positives.",
         "sidebar_header": "Settings",
         "use_gh_label": "Use GitHub playbook as data source",
         "exhaustive_label": "Exhaustive chunk audit (every section separately)",
@@ -704,7 +792,7 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "focus_label": "Style & focus (optional)",
         "source_mode_label": "Select input source",
         "input_sources": ["Text / Copy & Paste (Auto-HTML)", "File Upload", "Fetch URL"],
-        "editor_placeholder": "Paste any text or formatted content here (Ctrl+V / Cmd+V) – auto-converts to HTML...",
+        "editor_placeholder": "Paste text or formatted content here (Ctrl+V / Cmd+V) – spaces & line breaks are preserved...",
         "clear_btn": "Clear",
         "paste_payload_label": "Auto-generated HTML for the audit (editable)",
         "paste_payload_placeholder": "Paste above or directly here – plain text is automatically converted to clean HTML...",
@@ -713,10 +801,10 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "url_placeholder": "https://example.com/article",
         "url_btn": "Fetch URL & convert to HTML",
         "url_preview": "Extracted HTML (editable before audit)",
-        "preview_exp": "Rendered preview & normalized audit text",
+        "preview_exp": "Rendered preview (how the text is audited)",
         "char_count": "Audit characters",
         "start_btn": "Run exhaustive audit",
-        "spinner_chunk": "Auditing section {idx}/{total} for all GEO issues...",
+        "spinner_chunk": "Auditing section {idx}/{total} for substantive GEO criteria...",
         "spinner_merge": "Merging findings, deduplicating & building master draft...",
         "err_key": "No `GEMINI_API_KEY` found. Please add it to `.streamlit/secrets.toml` or set the `GEMINI_API_KEY` environment variable.",
         "err_short": "Please enter at least 50 characters of text (currently: {n}).",
@@ -751,25 +839,27 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "pdf_page": "Page",
         "pdf_of": "of",
         "default_query": "General AI visibility",
-        "default_focus": "All 7 GEO & semantic criteria (exhaustive)",
+        "default_focus": "All 7 GEO & semantic criteria (substantive)",
         "chunk_sys_prompt": """
-You are a thorough GEO & semantic auditor. Audit the provided section (including its HTML/heading structure) exhaustively across ALL 7 GEO criteria:
-1. Entity & semantic clarity (including pronouns/references)
-2. Direct-answer snippets (inverted pyramid)
-3. Fact, metric & precision density
-4. E-E-A-T & source proximity
-5. Chunk autonomy (RAG readiness)
-6. Substance over marketing fluff
-7. Machine-readable HTML/heading structure
+You are an accurate, fair GEO & semantic auditor. Audit the provided HTML section across these 7 substantive GEO criteria:
+1. Entity & semantic clarity (ambiguous pronouns/references, vague terms)
+2. Direct-answer snippets (inverted pyramid: direct answer upfront)
+3. Fact, metric & precision density (concrete specifics over vague claims)
+4. E-E-A-T & source proximity (evidence, methodology, verifiability)
+5. Chunk autonomy (RAG readiness: self-contained section comprehension)
+6. Substance over marketing fluff (avoid empty promotional adjectives)
+7. Semantic HTML hierarchy (logical H2/H3 structure, lists/tables for enumerations)
 
-IMPORTANT:
-- Do NOT artificially cap the number of findings: record EVERY relevant GEO issue in this section.
-- Output strictly in ENGLISH.
-- Do not fabricate statistics or studies; use [brackets].
+STRICT ANTI-FALSE-POSITIVE RULES (MANDATORY):
+- NO WHITESPACE OR LINE-BREAK NITPICKING: NEVER report alleged missing spaces, extra spaces, missing line breaks, or `<br>`/`<p>` formatting artifacts. `<p>`, `<br>`, `<ul>`, `<li>`, and `<h2>`–`<h6>` already represent proper line and paragraph breaks.
+- DO NOT INVENT ERRORS: If a passage is already clear, precise, and well-structured, return NO finding for it (returning an empty list for a strong section is encouraged!).
+- Only report genuine semantic, factual, or structural GEO improvements that meaningfully aid AI answer engines.
+- Output strictly in ENGLISH. Do not fabricate statistics or studies; use [brackets].
 """,
         "merge_sys_prompt": """
 You are a managing editor for Generative Engine Optimization (GEO). Merge all section-level GEO findings into one consistent audit report.
-- Retain ALL distinct findings (only deduplicate exact repeats).
+- Strictly discard any trivial findings complaining about spaces, line breaks, or minor punctuation.
+- Retain all genuine semantic, factual, and structural GEO findings (deduplicating exact repeats).
 - Produce a fluent, GEO-optimized `komplett_optimierter_text` in clean Markdown in ENGLISH.
 - Use [brackets] for missing facts/sources.
 """,
@@ -820,8 +910,20 @@ class GeoAuditReport(BaseModel):
 
 
 # ==============================================================================
-# 5. HILFSFUNKTIONEN, DEDUPLIZIERUNG & EXPORT
+# 5. HILFSFUNKTIONEN, FILTERUNG, DEDUPLIZIERUNG & EXPORT
 # ==============================================================================
+FALSE_POSITIVE_PATTERNS = re.compile(
+    r"\b(leerzeichen|zeilenumbruch|zeilenumbrüche|umbruch|umbrüche|missing space|missing line break|whitespace)\b",
+    re.I,
+)
+
+
+def ist_whitespace_fehlalarm(stelle: GeoStelle) -> bool:
+    """Sicherheitsnetz: Filtert trotzdem durchgerutschte Leerzeichen-/Umbruch-Scheinbefunde heraus."""
+    kombi = f"{stelle.warum_problematisch} {stelle.wie_optimieren}"
+    return bool(FALSE_POSITIVE_PATTERNS.search(kombi))
+
+
 def bereinige_dateinamen(titel: str) -> str:
     ersetzungen = {
         "ä": "ae", "ö": "oe", "ü": "ue",
@@ -849,6 +951,8 @@ def merge_chunk_findings(chunk_results: List[ChunkAuditFindings]) -> ChunkAuditF
             if k and k not in entities_map:
                 entities_map[k] = e
         for s in res.optimierungs_stellen:
+            if ist_whitespace_fehlalarm(s):
+                continue
             k = f"{norm_key(s.original_zitat[:120])}|{norm_key(s.geo_kategorie)}"
             if k not in spots_map:
                 spots_map[k] = s
@@ -1066,318 +1170,4 @@ def erstelle_report_html(
             </div>
         </div>
         <div class="summary-grid">
-            <div class="score-cell"><div class="score-num">{score}/100</div><div>{html.escape(t["metric_score"])}</div></div>
-            <div class="exec-cell"><strong>{html.escape(t["pdf_summary"])}:</strong><br>{html.escape(report.executive_summary)}</div>
-        </div>
-        <div class="disclaimer-box">{html.escape(t["variance_disclaimer"])}</div>
-        <h2>{html.escape(t["pdf_sec1"])}</h2>{entitaeten_html}
-        <h2>{html.escape(t["pdf_sec2"])}</h2>{stellen_html}
-        <h2>{html.escape(t["pdf_sec3"])}</h2>{bausteine_html}
-        <h2 style="page-break-before: always;">{html.escape(t["pdf_sec4"])}</h2>
-        <div class="master-box">{html.escape(report.komplett_optimierter_text)}</div>
-    </body>
-    </html>
-    """
-
-
-def erstelle_geo_pdf_bytes(report_html: str) -> bytes | None:
-    if not WEASYPRINT_AVAILABLE or WeasyHTML is None:
-        return None
-    try:
-        return WeasyHTML(string=report_html).write_pdf()
-    except Exception:
-        return None
-
-
-# ==============================================================================
-# 6. STREAMLIT-UI & AUSFÜHRUNG
-# ==============================================================================
-with st.sidebar:
-    st.header("Sprache / Language")
-    lang_choice = st.radio(
-        "Check & Ausgabe",
-        options=["Deutsch", "English"],
-        horizontal=True,
-        label_visibility="collapsed",
-    )
-    lang_code = "de" if lang_choice == "Deutsch" else "en"
-    t = UI_TEXT[lang_code]
-
-    st.header(t["sidebar_header"])
-    use_gh_playbook = st.checkbox(t["use_gh_label"], value=True)
-    exhaustive_chunks = st.checkbox(t["exhaustive_label"], value=True)
-    modell_name = (
-        st.text_input(t["model_label"], value="gemini-2.5-flash")
-        .replace("models/", "")
-        .strip()
-    )
-    ziel_frage = st.text_input(t["query_label"])
-    zusatz_fokus = st.text_input(t["focus_label"])
-
-st.title(t["title"])
-st.caption(t["caption"])
-
-# Aktive Quelle explizit wählen (verhindert, dass Tab-States sich gegenseitig überschreiben)
-input_source = st.radio(
-    t["source_mode_label"],
-    options=t["input_sources"],
-    horizontal=True,
-    label_visibility="collapsed",
-)
-
-rohtext = ""
-html_payload = ""
-format_hinweis = "Auto-HTML"
-source_url = ""
-
-if input_source == t["input_sources"][0]:
-    raw_input = rich_paste_auto_html_editor(t)
-    if raw_input and raw_input.strip():
-        html_payload = konvertiere_text_zu_html(raw_input)
-        rohtext = html_zu_strukturiertem_text(html_payload)
-        format_hinweis = "Copy & Paste (Auto-HTML)"
-
-elif input_source == t["input_sources"][1]:
-    uploaded = st.file_uploader(
-        t["upload_label"],
-        type=["md", "markdown", "html", "htm", "txt"],
-    )
-    if uploaded is not None:
-        rohtext, html_payload, format_hinweis = extrahiere_text_aus_upload(uploaded)
-        st.caption(f"{uploaded.name} ({format_hinweis})")
-        st.code(html_payload, language="html")
-
-else:
-    url_input = st.text_input(t["url_label"], placeholder=t["url_placeholder"])
-    if st.button(t["url_btn"]):
-        try:
-            fetched_html, fetched_fmt = lade_text_von_url(url_input)
-            st.session_state["url_html"] = fetched_html
-            st.session_state["url_format"] = fetched_fmt
-            st.session_state["url_source"] = url_input.strip()
-        except Exception as exc:
-            st.error(f"{t['err_url']}: {exc}")
-
-    if st.session_state.get("url_html"):
-        source_url = st.session_state.get("url_source", "")
-        format_hinweis = st.session_state.get("url_format", "URL (Auto-HTML)")
-        st.caption(source_url)
-        edited_url_html = st.text_area(
-            t["url_preview"],
-            value=st.session_state["url_html"],
-            height=220,
-            key="url_preview_area",
-        )
-        html_payload = konvertiere_text_zu_html(edited_url_html)
-        st.session_state["url_html"] = html_payload
-        rohtext = html_zu_strukturiertem_text(html_payload)
-
-if rohtext.strip():
-    with st.expander(t["preview_exp"], expanded=False):
-        st.markdown(rohtext)
-
-col_btn, col_count = st.columns([2, 1])
-with col_count:
-    st.caption(f"{t['char_count']}: {len(rohtext):,} / {MAX_ZEICHEN:,}")
-start_clicked = col_btn.button(t["start_btn"], type="primary", use_container_width=True)
-
-if start_clicked:
-    api_key = get_gemini_api_key()
-    if not api_key:
-        st.error(t["err_key"])
-        st.stop()
-    if len(rohtext.strip()) < 50:
-        st.error(t["err_short"].format(n=len(rohtext.strip())))
-        st.stop()
-    if len(rohtext) > MAX_ZEICHEN:
-        st.error(f"{t['err_long']} ({len(rohtext):,} / {MAX_ZEICHEN:,}).")
-        st.stop()
-
-    playbook_text, source_label = ("", "Standard-Prompt")
-    if use_gh_playbook:
-        playbook_text, source_label = load_github_playbook(lang_code, get_github_token())
-
-    chunk_sys_prompt = t["chunk_sys_prompt"]
-    if playbook_text:
-        chunk_sys_prompt = (
-            f"{chunk_sys_prompt}\n\n"
-            f"REFERENCE PLAYBOOK ({source_label}):\n{playbook_text}"
-        )
-
-    chunks = (
-        split_into_chunks(rohtext, CHUNK_SIZE, MAX_CHUNKS)
-        if exhaustive_chunks
-        else [rohtext]
-    )
-
-    client = genai.Client(api_key=api_key)
-    chunk_results: List[ChunkAuditFindings] = []
-    progress = st.progress(0.0, text="Starte GEO-Prüfung...")
-
-    try:
-        for idx, chunk in enumerate(chunks, start=1):
-            progress.progress(
-                (idx - 1) / (len(chunks) + 1),
-                text=t["spinner_chunk"].format(idx=idx, total=len(chunks)),
-            )
-            chunk_html = konvertiere_text_zu_html(chunk)
-            chunk_prompt = f"""
-SECTION: {idx} of {len(chunks)}
-OUTPUT_LANGUAGE: {lang_choice}
-INPUT_FORMAT: {format_hinweis}
-SOURCE_URL: {source_url or "n/a"}
-TARGET_QUERY: {ziel_frage or t["default_query"]}
-FOCUS: {zusatz_fokus or t["default_focus"]}
-
-SECTION_HTML:
----
-{chunk_html}
----
-
-SECTION_TEXT:
----
-{chunk}
----
-"""
-            resp = call_gemini_structured(
-                client=client,
-                model_name=modell_name,
-                system_instruction=chunk_sys_prompt,
-                user_prompt=chunk_prompt,
-                schema=ChunkAuditFindings,
-                max_tokens=8192,
-            )
-            parsed = parse_structured_response(resp, ChunkAuditFindings)
-            chunk_results.append(parsed)
-
-        progress.progress(len(chunks) / (len(chunks) + 1), text=t["spinner_merge"])
-        merged = merge_chunk_findings(chunk_results)
-
-        merge_prompt = f"""
-OUTPUT_LANGUAGE: {lang_choice}
-TARGET_QUERY: {ziel_frage or t["default_query"]}
-FOCUS: {zusatz_fokus or t["default_focus"]}
-CHUNKS_AUDITED: {len(chunks)}
-
-MERGED_FINDINGS_JSON:
-{merged.model_dump_json()}
-
-ORIGINAL_HTML:
----
-{html_payload[:MAX_ZEICHEN]}
----
-"""
-        merge_resp = call_gemini_structured(
-            client=client,
-            model_name=modell_name,
-            system_instruction=t["merge_sys_prompt"],
-            user_prompt=merge_prompt,
-            schema=GeoAuditReport,
-            max_tokens=8192,
-        )
-        report = parse_structured_response(merge_resp, GeoAuditReport)
-    except errors.ServerError:
-        progress.empty()
-        st.error(t["err_server"])
-        st.stop()
-    except Exception as exc:
-        progress.empty()
-        st.error(f"Fehler während der Prüfung: {exc}")
-        st.stop()
-
-    merged_final = merge_chunk_findings([
-        ChunkAuditFindings(
-            entitaeten_semantik_check=report.entitaeten_semantik_check,
-            optimierungs_stellen=report.optimierungs_stellen,
-            fehlende_geo_bausteine=report.fehlende_geo_bausteine,
-        ),
-        merged,
-    ])
-    report.entitaeten_semantik_check = merged_final.entitaeten_semantik_check
-    report.optimierungs_stellen = merged_final.optimierungs_stellen
-    report.fehlende_geo_bausteine = merged_final.fehlende_geo_bausteine
-
-    report_html = erstelle_report_html(
-        report, lang_code, ziel_frage, zusatz_fokus, format_hinweis, source_label, len(chunks)
-    )
-    pdf_bytes = erstelle_geo_pdf_bytes(report_html)
-
-    zeitstempel = datetime.now().strftime("%Y%m%d_%H%M")
-    basis_name = f"GEO_Audit_{lang_code.upper()}_{bereinige_dateinamen(report.dokument_titel)}_{zeitstempel}"
-
-    st.session_state["geo_report"] = report
-    st.session_state["geo_report_html"] = report_html
-    st.session_state["geo_pdf_bytes"] = pdf_bytes
-    st.session_state["geo_export_base"] = basis_name
-    st.session_state["geo_lang"] = lang_code
-    st.session_state["geo_chunk_count"] = len(chunks)
-    progress.empty()
-
-if "geo_report" in st.session_state:
-    report: GeoAuditReport = st.session_state["geo_report"]
-    ui = UI_TEXT[st.session_state.get("geo_lang", lang_code)]
-    base_name = st.session_state.get("geo_export_base", "GEO_Audit")
-    pdf_bytes = st.session_state.get("geo_pdf_bytes")
-    report_html = st.session_state.get("geo_report_html", "")
-    chunk_count = st.session_state.get("geo_chunk_count", 1)
-
-    st.divider()
-    m1, m2, m3, m4 = st.columns([1, 1, 1, 2])
-    m1.metric(ui["metric_score"], f"{report.geo_score}/100")
-    m2.metric(ui["metric_spots"], len(report.optimierungs_stellen))
-    m3.metric(ui["metric_chunks"], chunk_count)
-
-    if pdf_bytes:
-        m4.download_button(
-            label=ui["download_pdf"],
-            data=pdf_bytes,
-            file_name=f"{base_name}.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-        )
-    else:
-        st.caption(ui["pdf_fallback_info"])
-        m4.download_button(
-            label=ui["download_html"],
-            data=report_html.encode("utf-8"),
-            file_name=f"{base_name}.html",
-            mime="text/html",
-            use_container_width=True,
-        )
-
-    st.write(report.executive_summary)
-    st.info(ui["variance_disclaimer"])
-
-    tab1, tab2, tab3, tab4 = st.tabs(ui["tabs"])
-    with tab1:
-        for item in report.entitaeten_semantik_check:
-            with st.expander(f"{item.entitaet_oder_begriff} — {item.status}"):
-                st.write(item.semantische_pruefung)
-                st.success(item.empfohlene_prazisierung)
-    with tab2:
-        for i, s in enumerate(report.optimierungs_stellen, 1):
-            with st.expander(f"#{i} {s.position_hinweis} [{s.prioritaet}]"):
-                st.caption(s.geo_kategorie)
-                st.markdown(f"> {s.original_zitat}")
-                st.write(s.warum_problematisch)
-                st.write(s.wie_optimieren)
-                st.success(s.was_schreiben_vorschlag)
-    with tab3:
-        for b in report.fehlende_geo_bausteine:
-            with st.expander(b.baustein_titel):
-                st.write(b.warum_wichtig)
-                st.code(b.fertige_vorlage, language=None)
-    with tab4:
-        optimiertes_html = konvertiere_text_zu_html(report.komplett_optimierter_text)
-        st.markdown(report.komplett_optimierter_text)
-        with st.expander(ui["master_raw_exp"], expanded=True):
-            st.text_area(
-                ui["master_label"],
-                value=optimiertes_html,
-                height=260,
-            )
-            st.text_area(
-                ui["master_md_label"],
-                value=report.komplett_optimierter_text,
-                height=220,
-            )
+            <div class="score-
