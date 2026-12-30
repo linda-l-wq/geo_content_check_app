@@ -23,6 +23,8 @@ except Exception:
     WEASYPRINT_AVAILABLE = False
 
 MAX_ZEICHEN = 15000
+CHUNK_SIZE = 2800
+MAX_CHUNKS = 6
 
 # Optional: GitHub-Knowledge-Base als Datenquelle (mit lokalem Fallback)
 GITHUB_GUIDES = {
@@ -92,7 +94,7 @@ def load_github_playbook(lang_code: str, token: str = "") -> tuple[str, str]:
 
 
 # ==============================================================================
-# 2. TEXT-EXTRAKTION (RICH-PASTE, DATEI & URL)
+# 2. TEXT-EXTRAKTION & CHUNKING
 # ==============================================================================
 def html_zu_strukturiertem_text(raw_html: str) -> str:
     """Extrahiert Haupttext und erhält H1–H6 sowie Listen grob als Markdown."""
@@ -166,6 +168,40 @@ def lade_text_von_url(url: str) -> tuple[str, str]:
     return raw.strip(), "URL (Text/Markdown)"
 
 
+def split_into_chunks(text: str, max_chars: int = CHUNK_SIZE, max_chunks: int = MAX_CHUNKS) -> List[str]:
+    """Teilt den Text an Absatzgrenzen in Chunks für lückenlose Prüfung."""
+    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text.strip()) if p.strip()]
+    if not paragraphs:
+        return [text.strip()]
+
+    chunks: List[str] = []
+    current = ""
+
+    for p in paragraphs:
+        candidate = f"{current}\n\n{p}".strip() if current else p
+        if len(candidate) <= max_chars:
+            current = candidate
+        else:
+            if current:
+                chunks.append(current)
+                current = ""
+            if len(p) > max_chars:
+                for i in range(0, len(p), max_chars):
+                    chunks.append(p[i : i + max_chars])
+            else:
+                current = p
+
+    if current:
+        chunks.append(current)
+
+    if len(chunks) > max_chunks:
+        merged = chunks[: max_chunks - 1]
+        merged.append("\n\n".join(chunks[max_chunks - 1 :]))
+        return merged
+
+    return chunks
+
+
 def rich_paste_editor(labels: dict, height: int = 240) -> str:
     """Ermöglicht Copy & Paste mit sichtbarer Formatierung (contenteditable)."""
     component_html = f"""
@@ -225,9 +261,10 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
 UI_TEXT = {
     "de": {
         "title": "🚀 GEO- & Semantik-Auditor",
-        "caption": "Gesamt-Audit in einem Durchlauf – Prüfung & Ausgabe in Deutsch oder Englisch.",
+        "caption": "Vollständiges Chunk-Audit über alle 7 GEO-Kriterien – Prüfung & Ausgabe in Deutsch oder Englisch.",
         "sidebar_header": "Einstellungen",
         "use_gh_label": "GitHub-Playbook als Datenquelle nutzen",
+        "exhaustive_label": "Exhaustive Chunk-Prüfung (alle Absätze einzeln)",
         "model_label": "KI-Modell",
         "query_label": "Ziel-Suchanfrage / Keyword (optional)",
         "focus_label": "Stil & Schwerpunkt (optional)",
@@ -249,21 +286,23 @@ UI_TEXT = {
         "url_preview": "Extrahierter Inhalt (vor dem Audit prüfbar)",
         "preview_exp": "Formatierte Vorschau (Markdown)",
         "char_count": "Zeichen",
-        "start_btn": "Gesamt-Audit starten",
-        "spinner": "Führe GEO-Audit durch & erstelle Export...",
+        "start_btn": "Vollständiges Audit starten",
+        "spinner_chunk": "Prüfe Abschnitt {idx}/{total} auf alle GEO-Fehler...",
+        "spinner_merge": "Führe Befunde zusammen, dedupliziere & erstelle Master-Text...",
         "err_key": "Kein `GEMINI_API_KEY` gefunden. Bitte in `.streamlit/secrets.toml` oder Streamlit-Secrets hinterlegen.",
         "err_short": "Bitte mindestens 50 Zeichen eingeben.",
         "err_long": "Text zu lang",
         "err_url": "URL konnte nicht geladen werden",
         "metric_score": "GEO-Score",
-        "metric_spots": "Textstellen",
+        "metric_spots": "Befunde (gesamt)",
+        "metric_chunks": "Geprüfte Chunks",
         "download_pdf": "📄 PDF herunterladen",
         "download_html": "🌐 HTML-Report herunterladen (PDF-Fallback)",
         "pdf_fallback_info": "WeasyPrint ist in dieser Umgebung nicht verfügbar – Export läuft als HTML.",
         "tabs": ["Entitäten", "Textstellen", "Bausteine", "Master-Text"],
         "master_label": "Optimierter Text (Roh-Markdown)",
         "master_raw_exp": "Roh-Markdown zum Kopieren",
-        "pdf_super": "Generative Engine Optimization (GEO) • Gesamt-Audit",
+        "pdf_super": "Generative Engine Optimization (GEO) • Voll-Audit",
         "pdf_query": "Ziel-Suchanfrage",
         "pdf_focus": "Prüf-Schwerpunkt",
         "pdf_format": "Eingabeformat",
@@ -277,22 +316,35 @@ UI_TEXT = {
         "pdf_page": "Seite",
         "pdf_of": "von",
         "default_query": "Allgemeine KI-Sichtbarkeit",
-        "default_focus": "Alle 7 GEO- & Semantik-Kriterien",
-        "sys_prompt": """
-Du bist ein leitender Auditor und Redakteur für Generative Engine Optimization (GEO), Semantik und RAG.
-Prüfe den eingereichten Text in EINEM Durchlauf und liefere ALLE Ausgaben (inkl. Kategorien, Begründungen, Vorschlägen und Master-Text) ausschließlich auf DEUTSCH.
+        "default_focus": "Alle 7 GEO- & Semantik-Kriterien (lückenlos)",
+        "chunk_sys_prompt": """
+Du bist ein kompromissloser GEO- & Semantik-Auditor. Prüfe den übergebenen TEXTABSCHNITT vollständig und ohne Auslassungen auf ALLE 7 GEO-Kriterien:
+1. Entitäten- & Semantik-Klarheit (inkl. Pronomen/Bezüge)
+2. Direct-Answer-Snippets (Inverted Pyramid)
+3. Fakten-, Zahlen- & Präzisionsdichte
+4. E-E-A-T & Quellennähe
+5. Chunk-Autonomie (RAG-Tauglichkeit)
+6. Substanz statt Werbefloskeln
+7. Maschinenlesbare Struktur
 
-Stil- und Qualitätsprinzip:
-- Flüssig, lebendig, natürlich und angenehm zu lesen – keine leeren Werbefloskeln, keine erfundenen Zahlen/Quellen.
-- Nutze [Platzhalter] für fehlende Fakten oder Quellen.
-- Prüfe alle 7 Kriterien: Entitäten-/Semantik-Klarheit, Direct-Answer-Snippets, Fakten-/Statistikdichte, E-E-A-T/Quellen, Chunk-Autonomie, Werbefloskeln vs. Stil, maschinenlesbare Struktur.
+WICHTIG:
+- Keine künstliche Begrenzung der Trefferzahl: erfasse JEDEN relevanten GEO-Mangel in diesem Abschnitt (auch in den letzten Sätzen).
+- Antworte ausschließlich auf DEUTSCH.
+- Erfinde keine Statistiken oder Studien; nutze [Platzhalter].
+""",
+        "merge_sys_prompt": """
+Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus allen Abschnitten gesammelten GEO-Befunde zu einem konsistenten Gesamtbericht zusammen.
+- Behalte ALLE eindeutigen Befunde bei (nichts weglassen, nur exakte Duplikate zusammenführen).
+- Erstelle einen flüssigen, lückenlos GEO-optimierten `komplett_optimierter_text` auf DEUTSCH.
+- Nutze [Platzhalter] für fehlende Fakten/Quellen.
 """,
     },
     "en": {
         "title": "🚀 GEO & Semantic Auditor",
-        "caption": "Full single-pass audit – check & output in English or German.",
+        "caption": "Exhaustive chunk-by-chunk audit across all 7 GEO criteria – check & output in English or German.",
         "sidebar_header": "Settings",
         "use_gh_label": "Use GitHub playbook as data source",
+        "exhaustive_label": "Exhaustive chunk audit (every section separately)",
         "model_label": "AI Model",
         "query_label": "Target search query / keyword (optional)",
         "focus_label": "Style & focus (optional)",
@@ -314,14 +366,16 @@ Stil- und Qualitätsprinzip:
         "url_preview": "Extracted content (editable before audit)",
         "preview_exp": "Formatted preview (Markdown)",
         "char_count": "Characters",
-        "start_btn": "Run full audit",
-        "spinner": "Running GEO audit & building export...",
+        "start_btn": "Run exhaustive audit",
+        "spinner_chunk": "Auditing section {idx}/{total} for all GEO issues...",
+        "spinner_merge": "Merging findings, deduplicating & building master draft...",
         "err_key": "No `GEMINI_API_KEY` found. Please add it to `.streamlit/secrets.toml` or Streamlit Secrets.",
         "err_short": "Please enter at least 50 characters.",
         "err_long": "Text too long",
         "err_url": "Failed to fetch URL",
         "metric_score": "GEO Score",
-        "metric_spots": "Issues",
+        "metric_spots": "Total findings",
+        "metric_chunks": "Chunks audited",
         "download_pdf": "📄 Download PDF",
         "download_html": "🌐 Download HTML report (PDF fallback)",
         "pdf_fallback_info": "WeasyPrint is unavailable in this environment – exporting HTML instead.",
@@ -342,15 +396,27 @@ Stil- und Qualitätsprinzip:
         "pdf_page": "Page",
         "pdf_of": "of",
         "default_query": "General AI visibility",
-        "default_focus": "All 7 GEO & semantic criteria",
-        "sys_prompt": """
-You are a senior editor and auditor for Generative Engine Optimization (GEO), semantics, and RAG.
-Audit the submitted text in ONE pass and produce ALL outputs (including categories, rationales, suggestions, and the master draft) strictly in ENGLISH.
+        "default_focus": "All 7 GEO & semantic criteria (exhaustive)",
+        "chunk_sys_prompt": """
+You are a thorough GEO & semantic auditor. Audit the provided TEXT SECTION exhaustively with zero omissions across ALL 7 GEO criteria:
+1. Entity & semantic clarity (including pronouns/references)
+2. Direct-answer snippets (inverted pyramid)
+3. Fact, metric & precision density
+4. E-E-A-T & source proximity
+5. Chunk autonomy (RAG readiness)
+6. Substance over marketing fluff
+7. Machine-readable structure
 
-Style & quality rules:
-- Fluent, natural, readable prose—no empty marketing fluff, no fabricated stats or sources.
-- Use [brackets] for missing facts or citations.
-- Evaluate all 7 criteria: entity/semantic clarity, direct-answer snippets, fact/metric density, E-E-A-T/sources, chunk autonomy, fluff vs. style, machine-readable structure.
+IMPORTANT:
+- Do NOT artificially cap the number of findings: record EVERY relevant GEO issue in this section (including final paragraphs).
+- Output strictly in ENGLISH.
+- Do not fabricate statistics or studies; use [brackets].
+""",
+        "merge_sys_prompt": """
+You are a managing editor for Generative Engine Optimization (GEO). Merge all section-level GEO findings into one consistent audit report.
+- Retain ALL distinct findings (do not drop issues; only deduplicate exact repeats).
+- Produce a fluent, GEO-optimized `komplett_optimierter_text` in ENGLISH.
+- Use [brackets] for missing facts/sources.
 """,
     },
 }
@@ -382,6 +448,12 @@ class FehlenderBaustein(BaseModel):
     fertige_vorlage: str
 
 
+class ChunkAuditFindings(BaseModel):
+    entitaeten_semantik_check: List[EntitaetenSemantikBefund]
+    optimierungs_stellen: List[GeoStelle]
+    fehlende_geo_bausteine: List[FehlenderBaustein]
+
+
 class GeoAuditReport(BaseModel):
     dokument_titel: str
     geo_score: int = Field(ge=0, le=100)
@@ -393,7 +465,7 @@ class GeoAuditReport(BaseModel):
 
 
 # ==============================================================================
-# 5. HILFSFUNKTIONEN & EXPORT (HTML / PDF)
+# 5. HILFSFUNKTIONEN, DEDUPLIZIERUNG & EXPORT
 # ==============================================================================
 def bereinige_dateinamen(titel: str) -> str:
     ersetzungen = {
@@ -407,26 +479,88 @@ def bereinige_dateinamen(titel: str) -> str:
     return sauber[:45] if sauber else "Text"
 
 
-def ermittle_verfuegbares_modell(client: genai.Client, wunsch_modell: str) -> str:
-    verfuegbar = []
-    for m in client.models.list():
-        name = getattr(m, "name", "")
-        aktionen = getattr(m, "supported_actions", []) or []
-        if "generateContent" in aktionen and "gemini" in name.lower():
-            kurz = name.replace("models/", "")
-            if not any(x in kurz for x in ("tts", "image", "embedding", "robotics", "computer-use")):
-                verfuegbar.append(kurz)
-    if wunsch_modell in verfuegbar:
-        return wunsch_modell
-    for bevorzugt in [
-        "gemini-3.5-flash-lite",
-        "gemini-3.5-flash",
-        "gemini-3-flash-preview",
-        "gemini-2.5-flash",
-    ]:
-        if bevorzugt in verfuegbar:
-            return bevorzugt
-    return verfuegbar[0] if verfuegbar else wunsch_modell
+def norm_key(text: str) -> str:
+    return re.sub(r"\W+", " ", text.lower()).strip()
+
+
+def merge_chunk_findings(chunk_results: List[ChunkAuditFindings]) -> ChunkAuditFindings:
+    entities_map: dict[str, EntitaetenSemantikBefund] = {}
+    spots_map: dict[str, GeoStelle] = {}
+    blocks_map: dict[str, FehlenderBaustein] = {}
+
+    for res in chunk_results:
+        for e in res.entitaeten_semantik_check:
+            k = norm_key(e.entitaet_oder_begriff)
+            if k and k not in entities_map:
+                entities_map[k] = e
+        for s in res.optimierungs_stellen:
+            k = f"{norm_key(s.original_zitat[:120])}|{norm_key(s.geo_kategorie)}"
+            if k not in spots_map:
+                spots_map[k] = s
+        for b in res.fehlende_geo_bausteine:
+            k = norm_key(b.baustein_titel)
+            if k and k not in blocks_map:
+                blocks_map[k] = b
+
+    return ChunkAuditFindings(
+        entitaeten_semantik_check=list(entities_map.values()),
+        optimierungs_stellen=list(spots_map.values()),
+        fehlende_geo_bausteine=list(blocks_map.values()),
+    )
+
+
+def call_gemini_structured(
+    client: genai.Client,
+    model_name: str,
+    system_instruction: str,
+    user_prompt: str,
+    schema,
+    max_tokens: int = 32768,
+):
+    config = types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        response_mime_type="application/json",
+        response_schema=schema,
+        temperature=0.1,
+        max_output_tokens=max_tokens,
+    )
+    try:
+        return client.models.generate_content(
+            model=model_name, contents=user_prompt, config=config
+        )
+    except Exception as err:
+        err_str = str(err).lower()
+        if "max_output_tokens" in err_str or "token" in err_str:
+            fallback_cfg = types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                response_mime_type="application/json",
+                response_schema=schema,
+                temperature=0.1,
+                max_output_tokens=16384,
+            )
+            return client.models.generate_content(
+                model=model_name, contents=user_prompt, config=fallback_cfg
+            )
+        if any(k in err_str for k in ("404", "not_found", "not found", "not supported")):
+            verfuegbar = []
+            for m in client.models.list():
+                name = getattr(m, "name", "")
+                aktionen = getattr(m, "supported_actions", []) or []
+                if "generateContent" in aktionen and "gemini" in name.lower():
+                    kurz = name.replace("models/", "")
+                    if not any(x in kurz for x in ("tts", "image", "embedding", "robotics", "computer-use")):
+                        verfuegbar.append(kurz)
+            for bevorzugt in [
+                "gemini-3.5-flash-lite",
+                "gemini-3.5-flash",
+                "gemini-3-flash-preview",
+                "gemini-2.5-flash",
+            ]:
+                if bevorzugt in verfuegbar:
+                    return client.models.generate_content(
+                        model=bevorzugt, contents=user_prompt, config=config
+                    )
+        raise
 
 
 def erstelle_report_html(
@@ -436,6 +570,7 @@ def erstelle_report_html(
     zusatz_fokus: str,
     format_hinweis: str,
     source_label: str,
+    chunk_count: int,
 ) -> str:
     t = UI_TEXT[lang_code]
     jetzt = datetime.now().strftime("%d.%m.%Y %H:%M")
@@ -543,7 +678,7 @@ def erstelle_report_html(
                 <strong>{html.escape(t["pdf_query"])}:</strong> {html.escape(ziel_suchanfrage or t["default_query"])}<br>
                 <strong>{html.escape(t["pdf_focus"])}:</strong> {html.escape(zusatz_fokus or t["default_focus"])}<br>
                 <strong>{html.escape(t["pdf_format"])}:</strong> {html.escape(format_hinweis)}<br>
-                <strong>{html.escape(t["pdf_source"])}:</strong> {html.escape(source_label)}<br>
+                <strong>{html.escape(t["pdf_source"])}:</strong> {html.escape(source_label)} ({chunk_count} Chunks)<br>
                 <strong>{html.escape(t["pdf_date"])}:</strong> {jetzt}
             </div>
         </div>
@@ -586,6 +721,7 @@ with st.sidebar:
 
     st.header(t["sidebar_header"])
     use_gh_playbook = st.checkbox(t["use_gh_label"], value=True)
+    exhaustive_chunks = st.checkbox(t["exhaustive_label"], value=True)
     modell_name = (
         st.text_input(t["model_label"], value="gemini-3.5-flash-lite")
         .replace("models/", "")
@@ -683,69 +819,102 @@ if start_clicked:
     if use_gh_playbook:
         playbook_text, source_label = load_github_playbook(lang_code, get_github_token())
 
-    effective_system_prompt = t["sys_prompt"]
+    chunk_sys_prompt = t["chunk_sys_prompt"]
     if playbook_text:
-        effective_system_prompt = (
-            f"{effective_system_prompt}\n\n"
+        chunk_sys_prompt = (
+            f"{chunk_sys_prompt}\n\n"
             f"REFERENCE PLAYBOOK ({source_label}):\n{playbook_text}"
         )
 
-    with st.spinner(t["spinner"]):
-        client = genai.Client(api_key=api_key)
-        user_prompt = f"""
+    chunks = (
+        split_into_chunks(rohtext, CHUNK_SIZE, MAX_CHUNKS)
+        if exhaustive_chunks
+        else [rohtext]
+    )
+
+    client = genai.Client(api_key=api_key)
+    chunk_results: List[ChunkAuditFindings] = []
+    progress = st.progress(0.0)
+
+    for idx, chunk in enumerate(chunks, start=1):
+        progress.progress((idx - 1) / (len(chunks) + 1), text=t["spinner_chunk"].format(idx=idx, total=len(chunks)))
+        chunk_prompt = f"""
+        SECTION: {idx} of {len(chunks)}
         OUTPUT_LANGUAGE: {lang_choice}
         INPUT_FORMAT: {format_hinweis}
         SOURCE_URL: {source_url or "n/a"}
         TARGET_QUERY: {ziel_frage or t["default_query"]}
         FOCUS: {zusatz_fokus or t["default_focus"]}
 
-        TEXT:
+        SECTION_TEXT:
         ---
-        {rohtext}
+        {chunk}
         ---
         """
-        config = types.GenerateContentConfig(
-            system_instruction=effective_system_prompt,
-            response_mime_type="application/json",
-            response_schema=GeoAuditReport,
-            temperature=0.35,
-            max_output_tokens=16384,
+        resp = call_gemini_structured(
+            client=client,
+            model_name=modell_name,
+            system_instruction=chunk_sys_prompt,
+            user_prompt=chunk_prompt,
+            schema=ChunkAuditFindings,
         )
+        parsed = resp.parsed or ChunkAuditFindings.model_validate_json(resp.text)
+        chunk_results.append(parsed)
 
-        try:
-            response = client.models.generate_content(
-                model=modell_name,
-                contents=user_prompt,
-                config=config,
-            )
-        except Exception as err:
-            err_str = str(err).lower()
-            if any(k in err_str for k in ("404", "not_found", "not found", "not supported")):
-                fallback = ermittle_verfuegbares_modell(client, modell_name)
-                if fallback == modell_name:
-                    raise
-                response = client.models.generate_content(
-                    model=fallback,
-                    contents=user_prompt,
-                    config=config,
-                )
-            else:
-                raise
+    progress.progress(len(chunks) / (len(chunks) + 1), text=t["spinner_merge"])
+    merged = merge_chunk_findings(chunk_results)
 
-        report = response.parsed or GeoAuditReport.model_validate_json(response.text)
-        report_html = erstelle_report_html(
-            report, lang_code, ziel_frage, zusatz_fokus, format_hinweis, source_label
-        )
-        pdf_bytes = erstelle_geo_pdf_bytes(report_html)
+    merge_prompt = f"""
+    OUTPUT_LANGUAGE: {lang_choice}
+    TARGET_QUERY: {ziel_frage or t["default_query"]}
+    FOCUS: {zusatz_fokus or t["default_focus"]}
+    CHUNKS_AUDITED: {len(chunks)}
 
-        zeitstempel = datetime.now().strftime("%Y%m%d_%H%M")
-        basis_name = f"GEO_Audit_{lang_code.upper()}_{bereinige_dateinamen(report.dokument_titel)}_{zeitstempel}"
+    MERGED_ENTITIES_JSON:
+    {merged.model_dump_json()}
 
-        st.session_state["geo_report"] = report
-        st.session_state["geo_report_html"] = report_html
-        st.session_state["geo_pdf_bytes"] = pdf_bytes
-        st.session_state["geo_export_base"] = basis_name
-        st.session_state["geo_lang"] = lang_code
+    ORIGINAL_TEXT:
+    ---
+    {rohtext[:MAX_ZEICHEN]}
+    ---
+    """
+    merge_resp = call_gemini_structured(
+        client=client,
+        model_name=modell_name,
+        system_instruction=t["merge_sys_prompt"],
+        user_prompt=merge_prompt,
+        schema=GeoAuditReport,
+    )
+    report = merge_resp.parsed or GeoAuditReport.model_validate_json(merge_resp.text)
+
+    # Sicherstellen, dass kein Chunk-Befund beim Merge verloren geht
+    merged_final = merge_chunk_findings([
+        ChunkAuditFindings(
+            entitaeten_semantik_check=report.entitaeten_semantik_check,
+            optimierungs_stellen=report.optimierungs_stellen,
+            fehlende_geo_bausteine=report.fehlende_geo_bausteine,
+        ),
+        merged,
+    ])
+    report.entitaeten_semantik_check = merged_final.entitaeten_semantik_check
+    report.optimierungs_stellen = merged_final.optimierungs_stellen
+    report.fehlende_geo_bausteine = merged_final.fehlende_geo_bausteine
+
+    report_html = erstelle_report_html(
+        report, lang_code, ziel_frage, zusatz_fokus, format_hinweis, source_label, len(chunks)
+    )
+    pdf_bytes = erstelle_geo_pdf_bytes(report_html)
+
+    zeitstempel = datetime.now().strftime("%Y%m%d_%H%M")
+    basis_name = f"GEO_Audit_{lang_code.upper()}_{bereinige_dateinamen(report.dokument_titel)}_{zeitstempel}"
+
+    st.session_state["geo_report"] = report
+    st.session_state["geo_report_html"] = report_html
+    st.session_state["geo_pdf_bytes"] = pdf_bytes
+    st.session_state["geo_export_base"] = basis_name
+    st.session_state["geo_lang"] = lang_code
+    st.session_state["geo_chunk_count"] = len(chunks)
+    progress.empty()
 
 if "geo_report" in st.session_state:
     report: GeoAuditReport = st.session_state["geo_report"]
@@ -753,14 +922,16 @@ if "geo_report" in st.session_state:
     base_name = st.session_state.get("geo_export_base", "GEO_Audit")
     pdf_bytes = st.session_state.get("geo_pdf_bytes")
     report_html = st.session_state.get("geo_report_html", "")
+    chunk_count = st.session_state.get("geo_chunk_count", 1)
 
     st.divider()
-    m1, m2, m3 = st.columns([1, 1, 2])
+    m1, m2, m3, m4 = st.columns([1, 1, 1, 2])
     m1.metric(ui["metric_score"], f"{report.geo_score}/100")
     m2.metric(ui["metric_spots"], len(report.optimierungs_stellen))
+    m3.metric(ui["metric_chunks"], chunk_count)
 
     if pdf_bytes:
-        m3.download_button(
+        m4.download_button(
             label=ui["download_pdf"],
             data=pdf_bytes,
             file_name=f"{base_name}.pdf",
@@ -769,7 +940,7 @@ if "geo_report" in st.session_state:
         )
     else:
         st.caption(ui["pdf_fallback_info"])
-        m3.download_button(
+        m4.download_button(
             label=ui["download_html"],
             data=report_html.encode("utf-8"),
             file_name=f"{base_name}.html",
