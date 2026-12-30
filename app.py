@@ -164,8 +164,7 @@ def _inline_format_zu_html(text: str) -> str:
 class _WebArticleExtractor(HTMLParser):
     """
     DOM-Tiefen-basierter HTML-Extraktor für echte Webseiten (WordPress, Magazine, CMS).
-    Verhindert den Regex-Bug bei verschachtelten <article>/<header>/<div>-Tags und
-    erhält Leerzeichen um Inline-Tags verlustfrei.
+    Vermeidet zu aggressive Klassen-Filter, die Artikel-Wrapper oder TOCs verschlucken.
     """
 
     SKIP_TAGS = {
@@ -173,10 +172,10 @@ class _WebArticleExtractor(HTMLParser):
         "form", "button", "iframe", "canvas", "select", "option", "head",
     }
     NOISE_CLASS_KEYWORDS = (
-        "cookie", "consent", "gdpr", "banner", "popup", "modal", "newsletter",
-        "sidebar", "widget", "comment", "comments", "respond", "share", "social",
-        "breadcrumb", "pagination", "menu", "navbar", "navigation", "related-posts",
-        "wp-block-navigation", "site-footer", "site-header",
+        "cookie-banner", "cookie-consent", "gdpr", "cmplz", "borlabs",
+        "popup", "modal", "newsletter-signup", "sidebar",
+        "comment-respond", "comments-area", "share-buttons", "social-share",
+        "breadcrumb", "pagination", "site-footer", "site-header",
     )
     BLOCK_TAGS = {
         "h1", "h2", "h3", "h4", "h5", "h6",
@@ -194,19 +193,17 @@ class _WebArticleExtractor(HTMLParser):
         self.only_main = only_main
         self.skip_depth = 0
         self.main_depth = 0
-        self.found_main = False
         self.out: List[str] = []
 
     def _is_noise_attrs(self, tag: str, attrs: list[tuple[str, str | None]]) -> bool:
-        if tag in {"html", "body", "main", "article"}:
+        if tag in {"html", "body", "main", "article", "section", "div"}:
             return False
         attr_map = {k.lower(): (v or "").lower() for k, v in attrs}
         role = attr_map.get("role", "")
         if role in {"navigation", "banner", "contentinfo", "complementary", "dialog"}:
             return True
         ident = f"{attr_map.get('id', '')} {attr_map.get('class', '')}"
-        # Seiten-Header überspringen, aber Artikel-Header mit <h1> behalten
-        if tag == "header" and any(k in ident for k in ("site-header", "masthead", "navbar", "top-bar", "menu")):
+        if tag == "header" and any(k in ident for k in ("site-header", "masthead", "top-bar")):
             return True
         return any(kw in ident for kw in self.NOISE_CLASS_KEYWORDS)
 
@@ -227,7 +224,6 @@ class _WebArticleExtractor(HTMLParser):
 
         if t in {"main", "article"}:
             self.main_depth += 1
-            self.found_main = True
 
         if self.only_main and self.main_depth == 0:
             return
@@ -269,15 +265,15 @@ class _WebArticleExtractor(HTMLParser):
             return
         cleaned = normalisiere_unicode_whitespace(data)
         cleaned = re.sub(r"[ \t\r\n]+", " ", cleaned)
-        if cleaned:
+        if cleaned and cleaned.strip():
             self.out.append(html.escape(cleaned))
+        elif cleaned == " ":
+            self.out.append(" ")
 
     def get_clean_html(self) -> str:
         raw = "".join(self.out)
-        # Leerzeichen aus Inline-Tags sauber nach außen schieben
         raw = re.sub(r"<(strong|em|code)>(\s+)", r"\2<\1>", raw)
         raw = re.sub(r"(\s+)</(strong|em|code)>", r"</\1>\2", raw)
-        # Leere Tags entfernen
         raw = re.sub(r"<(p|h[1-6]|li|strong|em|code|blockquote)>\s*</\1>", "", raw)
         raw = re.sub(r"<(ul|ol|table|thead|tbody|tr)>\s*</\1>", "", raw)
         raw = re.sub(r"[ \t]{2,}", " ", raw)
@@ -288,9 +284,8 @@ class _WebArticleExtractor(HTMLParser):
 
 def extrahiere_sauberes_html_aus_webseite(raw_html: str) -> str:
     """
-    Versucht zuerst gezielt <main>/<article> zu extrahieren. Falls die Seite keine
-    solchen Tags nutzt (oder dort kaum Text liegt), fällt sie automatisch auf den
-    gesamten bereinigten Body zurück.
+    Extrahiert den Hauptartikel als sauberes HTML. Falls <main>/<article> zu kurz
+    oder nur ein Inhaltsverzeichnis ist, fällt sie automatisch auf den gesamten Body zurück.
     """
     p_main = _WebArticleExtractor(only_main=True)
     try:
@@ -299,13 +294,8 @@ def extrahiere_sauberes_html_aus_webseite(raw_html: str) -> str:
     except Exception:
         pass
     main_html = p_main.get_clean_html()
+    main_text = re.sub(r"<[^>]+>", " ", main_html).strip()
 
-    # Wenn im <main>/<article> genug echter Text steckt, nehmen wir ihn
-    text_only_main = re.sub(r"<[^>]+>", " ", main_html).strip()
-    if len(text_only_main) >= 200:
-        return main_html
-
-    # Fallback: Gesamte Seite ohne Nav/Footer/Cookie-Banner parsen
     p_all = _WebArticleExtractor(only_main=False)
     try:
         p_all.feed(raw_html)
@@ -313,12 +303,18 @@ def extrahiere_sauberes_html_aus_webseite(raw_html: str) -> str:
     except Exception:
         pass
     full_html = p_all.get_clean_html()
-    if full_html:
-        # Falls reiner Text ohne <p> übrig blieb, in Absätze fassen
-        if not ist_html_inhalt(full_html):
-            return konvertiere_text_zu_html(html.unescape(full_html))
-        return full_html
-    return main_html
+    full_text = re.sub(r"<[^>]+>", " ", full_html).strip()
+
+    if len(full_text) > max(len(main_text) * 1.5, 400):
+        chosen = full_html
+    elif len(main_text) >= 150:
+        chosen = main_html
+    else:
+        chosen = full_html or main_html
+
+    if chosen and not ist_html_inhalt(chosen):
+        return konvertiere_text_zu_html(html.unescape(chosen))
+    return chosen
 
 
 def bereinige_html(raw_html: str) -> str:
@@ -793,18 +789,6 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
     )
 
 
-def extrahiere_text_aus_upload(uploaded_file) -> tuple[str, str, str]:
-    raw = uploaded_file.getvalue().decode("utf-8", errors="replace")
-    suffix = Path(uploaded_file.name).suffix.lower()
-    if suffix in {".html", ".htm"} or ist_html_inhalt(raw):
-        html_version = extrahiere_sauberes_html_aus_webseite(raw)
-        strukturiert = html_zu_strukturiertem_text(html_version)
-        return strukturiert, html_version, "Datei (HTML)"
-    html_version = konvertiere_text_zu_html(raw)
-    strukturiert = html_zu_strukturiertem_text(html_version)
-    return strukturiert, html_version, f"Datei ({suffix.lstrip('.') or 'Text'} → HTML)"
-
-
 @st.cache_data(ttl=1800, show_spinner=False)
 def lade_text_von_url(url: str) -> tuple[str, str]:
     """
@@ -883,12 +867,11 @@ UI_TEXT = {
         "query_label": "Ziel-Suchanfrage / Keyword (optional)",
         "focus_label": "Stil & Schwerpunkt (optional)",
         "source_mode_label": "Eingabequelle wählen",
-        "input_sources": ["Text / Copy & Paste (Auto-HTML)", "Datei-Upload", "URL laden"],
+        "input_sources": ["Text / Copy & Paste (Auto-HTML)", "URL laden"],
         "editor_placeholder": "Hier Text oder formatierten Inhalt einfügen (Strg+V / Cmd+V) – Leerzeichen & Umbrüche bleiben erhalten...",
         "clear_btn": "Leeren",
         "paste_payload_label": "Automatisch erzeugtes HTML für das Audit (editierbar)",
         "paste_payload_placeholder": "Oben einfügen oder Text direkt hier hineinkopieren – wird automatisch in sauberes HTML umgewandelt...",
-        "upload_label": "Datei laden (.md, .html, .txt)",
         "url_label": "Seiten-URL",
         "url_placeholder": "https://beispiel.de/artikel",
         "url_btn": "URL laden & Vorschau anzeigen",
@@ -968,12 +951,11 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "query_label": "Target search query / keyword (optional)",
         "focus_label": "Style & focus (optional)",
         "source_mode_label": "Select input source",
-        "input_sources": ["Text / Copy & Paste (Auto-HTML)", "File Upload", "Fetch URL"],
+        "input_sources": ["Text / Copy & Paste (Auto-HTML)", "Fetch URL"],
         "editor_placeholder": "Paste text or formatted content here (Ctrl+V / Cmd+V) – spaces & line breaks are preserved...",
         "clear_btn": "Clear",
         "paste_payload_label": "Auto-generated HTML for the audit (editable)",
         "paste_payload_placeholder": "Paste above or directly here – plain text is automatically converted to clean HTML...",
-        "upload_label": "Upload file (.md, .html, .txt)",
         "url_label": "Page URL",
         "url_placeholder": "https://example.com/article",
         "url_btn": "Fetch URL & preview",
@@ -1440,16 +1422,6 @@ if input_source == t["input_sources"][0]:
         rohtext = html_zu_strukturiertem_text(html_payload)
         format_hinweis = "Copy & Paste (Auto-HTML)"
 
-elif input_source == t["input_sources"][1]:
-    uploaded = st.file_uploader(
-        t["upload_label"],
-        type=["md", "markdown", "html", "htm", "txt"],
-    )
-    if uploaded is not None:
-        rohtext, html_payload, format_hinweis = extrahiere_text_aus_upload(uploaded)
-        st.caption(f"{uploaded.name} ({format_hinweis})")
-        st.code(html_payload, language="html")
-
 else:
     url_input = st.text_input(t["url_label"], placeholder=t["url_placeholder"]).strip()
 
@@ -1467,7 +1439,6 @@ else:
             except Exception as exc:
                 st.error(f"{t['err_url']}: {exc}")
 
-    # Wenn im URL-Feld eine andere URL eingetippt wurde als zuletzt geladen, alten State nicht fälschlich verwenden
     loaded_url = st.session_state.get("url_source", "")
     if st.session_state.get("url_html") and (not url_input or url_input == loaded_url):
         source_url = loaded_url
@@ -1492,10 +1463,7 @@ with col_count:
 start_clicked = col_btn.button(t["start_btn"], type="primary", use_container_width=True)
 
 if start_clicked:
-    # KOMFORT-FIX: Wenn der Nutzer im URL-Modus eine URL eingegeben hat und direkt auf
-    # "Vollständiges Audit starten" klickt (ohne vorher "URL laden" zu drücken),
-    # laden wir die URL automatisch!
-    if input_source == t["input_sources"][2] and url_input and (
+    if input_source == t["input_sources"][1] and url_input and (
         not html_payload.strip() or url_input != st.session_state.get("url_source", "")
     ):
         try:
@@ -1696,13 +1664,23 @@ if "geo_report" in st.session_state:
                 st.markdown(f"> {s.original_zitat}")
                 st.write(s.warum_problematisch)
                 st.write(s.wie_optimieren)
+                st.caption("Vorschlag (KI-Entwurf – bitte vor Übernahme prüfen):")
                 st.success(s.was_schreiben_vorschlag)
     with tab3:
+        st.caption(
+            "Hinweis: Dies sind KI-generierte Entwurfs-Vorschläge – Quellen, Zahlen und "
+            "Einordnungen vor der Veröffentlichung prüfen und ggf. doppelte Bausteine zusammenführen."
+        )
         for b in report.fehlende_geo_bausteine:
-            with st.expander(b.baustein_titel):
+            with st.expander(f"Vorschlag: {b.baustein_titel}"):
                 st.write(b.warum_wichtig)
                 st.code(b.fertige_vorlage, language=None)
     with tab4:
+        st.info(
+            "Master-Text (KI-Entwurf): Zusammengeführte, GEO-optimierte Neufassung auf Basis "
+            "der Audit-Befunde und Bausteine – kein Originaltext. Fakten, Zahlen, Quellen und "
+            "Zeitangaben vor der Veröffentlichung redaktionell prüfen."
+        )
         optimiertes_html = konvertiere_text_zu_html(report.komplett_optimierter_text)
         st.markdown(report.komplett_optimierter_text)
         with st.expander(ui["master_raw_exp"], expanded=True):
