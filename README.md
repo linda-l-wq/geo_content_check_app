@@ -1,6 +1,5 @@
 # geo_content_check_app
 
-GEO- & Semantik-Auditor
 Eine Streamlit-App, mit der du Texte, kopierte Inhalte oder Webseiten-URLs automatisch gegen 7 GEO- und Semantik-Kriterien prüfen lassen kannst – inklusive Entitäten-Check, konkreten Textvorschlägen, fehlenden Bausteinen, PDF-/HTML-Export und einem ausbaubaren Master-Text.
 
 So ist das Projekt entstanden
