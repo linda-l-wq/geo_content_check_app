@@ -24,11 +24,3 @@ Der Aufbau lief in mehreren praktischen Schritten, immer getrieben von echten Te
 - **4 Ergebnis-Tabs:** Entitäten, Textstellen, Bausteine und Master-Text (HTML & Markdown) inkl. Ausbau-Button.
 - **Export:** PDF-Download (wenn WeasyPrint verfügbar ist) oder HTML-Report als Fallback.
 
-## Kurzstart
-
-1. `GEMINI_API_KEY` in `.streamlit/secrets.toml` oder als Umgebungsvariable setzen.
-2. Abhängigkeiten installieren (`streamlit`, `google-genai`, `pydantic`, optional `weasyprint`).
-3. App starten:
-
-```bash
-streamlit run app.py
