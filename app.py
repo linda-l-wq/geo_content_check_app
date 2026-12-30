@@ -912,6 +912,8 @@ UI_TEXT = {
         "master_label": "Optimierter Master-Text (HTML)",
         "master_md_label": "Optimierter Master-Text (Markdown)",
         "master_raw_exp": "HTML & Markdown zum Kopieren",
+        "expand_master_btn": "Master-Text ausbauen (Volltext aus Chunks)",
+        "expand_master_spinner": "Baue Volltext-Master abschnittsweise aus...",
         "pdf_super": "Generative Engine Optimization (GEO) • Voll-Audit",
         "pdf_query": "Ziel-Suchanfrage",
         "pdf_focus": "Prüf-Schwerpunkt",
@@ -999,6 +1001,8 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "master_label": "Optimized Master Text (HTML)",
         "master_md_label": "Optimized Master Text (Markdown)",
         "master_raw_exp": "Copy HTML & Markdown",
+        "expand_master_btn": "Expand master text (full draft from chunks)",
+        "expand_master_spinner": "Expanding full master draft section by section...",
         "pdf_super": "Generative Engine Optimization (GEO) • Full Audit",
         "pdf_query": "Target Query",
         "pdf_focus": "Focus",
@@ -1084,6 +1088,10 @@ class GeoAuditReport(BaseModel):
     optimierungs_stellen: List[GeoStelle] = Field(default_factory=list)
     fehlende_geo_bausteine: List[FehlenderBaustein] = Field(default_factory=list)
     komplett_optimierter_text: str
+
+
+class SectionRewrite(BaseModel):
+    optimierter_markdown: str
 
 
 # ==============================================================================
@@ -1283,6 +1291,50 @@ def call_gemini_structured(
     if last_error is not None:
         raise last_error
     raise RuntimeError("Gemini-Anfrage fehlgeschlagen.")
+
+
+def baue_volltext_master_aus_chunks(
+    client: genai.Client,
+    model_name: str,
+    chunks: List[str],
+    lang_choice: str,
+    ziel_suchanfrage: str,
+    zusatz_fokus: str,
+    sys_prompt: str,
+) -> str:
+    """Optimiert jeden Chunk einzeln und setzt den Master-Text ohne Verdichtung zusammen."""
+    teile: List[str] = []
+    for idx, chunk_html in enumerate(chunks, start=1):
+        if idx > 1:
+            time.sleep(1.2)
+        prompt = f"""
+OUTPUT_LANGUAGE: {lang_choice}
+SECTION: {idx} of {len(chunks)}
+TARGET_QUERY: {ziel_suchanfrage or "Allgemeine KI-Sichtbarkeit"}
+FOCUS: {zusatz_fokus or "Alle 7 GEO-Kriterien"}
+
+Aufgabe: Überarbeite NUR diesen Abschnitt GEO-optimiert in sauberem Markdown.
+- Behalte alle Fakten, Argumente, Aufzählungen und Unterpunkte dieses Abschnitts bei (keine Kurzfassung).
+- Erfinde keine neuen Statistiken, Studien oder Quellen; nutze [Platzhalter].
+- Ignoriere UI-Artefakte wie "Toggle".
+
+HTML_SECTION:
+---
+{chunk_html}
+---
+"""
+        resp = call_gemini_structured(
+            client=client,
+            model_name=model_name,
+            system_instruction=sys_prompt,
+            user_prompt=prompt,
+            schema=SectionRewrite,
+            max_tokens=8192,
+        )
+        parsed = parse_structured_response(resp, SectionRewrite)
+        if parsed.optimierter_markdown.strip():
+            teile.append(parsed.optimierter_markdown.strip())
+    return "\n\n".join(teile)
 
 
 def erstelle_report_html(
@@ -1676,6 +1728,12 @@ ORIGINAL_HTML_EXCERPT:
     st.session_state["geo_export_base"] = basis_name
     st.session_state["geo_lang"] = lang_code
     st.session_state["geo_chunk_count"] = len(html_chunks)
+    st.session_state["geo_html_chunks"] = html_chunks
+    st.session_state["geo_model_name"] = modell_name
+    st.session_state["geo_query"] = ziel_frage
+    st.session_state["geo_focus"] = zusatz_fokus
+    st.session_state["geo_format_hinweis"] = format_hinweis
+    st.session_state["geo_source_label"] = source_label
     progress.empty()
 
 if "geo_report" in st.session_state:
@@ -1743,6 +1801,44 @@ if "geo_report" in st.session_state:
             "der Audit-Befunde und Bausteine – kein Originaltext. Fakten, Zahlen, Quellen und "
             "Zeitangaben vor der Veröffentlichung redaktionell prüfen."
         )
+        chunks_fuer_ausbau = st.session_state.get("geo_html_chunks", [])
+        if chunks_fuer_ausbau and st.button(ui["expand_master_btn"]):
+            api_key = get_gemini_api_key()
+            if not api_key:
+                st.error(ui["err_key"])
+            else:
+                client = genai.Client(api_key=api_key)
+                active_lang = st.session_state.get("geo_lang", lang_code)
+                lang_ausgabe = "Deutsch" if active_lang == "de" else "English"
+                try:
+                    with st.spinner(ui["expand_master_spinner"]):
+                        volltext = baue_volltext_master_aus_chunks(
+                            client=client,
+                            model_name=st.session_state.get("geo_model_name", modell_name),
+                            chunks=chunks_fuer_ausbau,
+                            lang_choice=lang_ausgabe,
+                            ziel_suchanfrage=st.session_state.get("geo_query", ""),
+                            zusatz_fokus=st.session_state.get("geo_focus", ""),
+                            sys_prompt=ui["merge_sys_prompt"],
+                        )
+                    if volltext:
+                        report.komplett_optimierter_text = volltext
+                        updated_html = erstelle_report_html(
+                            report,
+                            active_lang,
+                            st.session_state.get("geo_query", ""),
+                            st.session_state.get("geo_focus", ""),
+                            st.session_state.get("geo_format_hinweis", "Auto-HTML"),
+                            st.session_state.get("geo_source_label", "Standard-Prompt"),
+                            len(chunks_fuer_ausbau),
+                        )
+                        st.session_state["geo_report"] = report
+                        st.session_state["geo_report_html"] = updated_html
+                        st.session_state["geo_pdf_bytes"] = erstelle_geo_pdf_bytes(updated_html)
+                        st.rerun()
+                except Exception as exc:
+                    st.error(f"Fehler beim Ausbauen des Master-Texts: {exc}")
+
         optimiertes_html = konvertiere_text_zu_html(report.komplett_optimierter_text)
         st.markdown(report.komplett_optimierter_text)
         with st.expander(ui["master_raw_exp"], expanded=True):
