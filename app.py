@@ -912,7 +912,7 @@ UI_TEXT = {
         "master_label": "Optimierter Master-Text (HTML)",
         "master_md_label": "Optimierter Master-Text (Markdown)",
         "master_raw_exp": "HTML & Markdown zum Kopieren",
-        "expand_master_btn": "Master-Text ausbauen (journalistischer Volltext aus Chunks)",
+        "expand_master_btn": "Master-Text ausbauen (Volltext aus Chunks)",
         "expand_master_spinner": "Baue journalistischen Volltext-Master abschnittsweise aus...",
         "pdf_super": "Generative Engine Optimization (GEO) • Voll-Audit",
         "pdf_query": "Ziel-Suchanfrage",
