@@ -28,9 +28,9 @@ except Exception:
     WeasyHTML = None
     WEASYPRINT_AVAILABLE = False
 
-MAX_ZEICHEN = 15000
+MAX_ZEICHEN = 30000
 CHUNK_SIZE = 3200
-MAX_CHUNKS = 6
+MAX_CHUNKS = 12
 
 GITHUB_GUIDES = {
     "de": "https://raw.githubusercontent.com/<OWNER>/<REPO>/<BRANCH>/knowledge/geo_writing_guide_de.md",
@@ -1558,7 +1558,7 @@ HTML_SECTION_TO_AUDIT:
         progress.progress(len(html_chunks) / (len(html_chunks) + 1), text=t["spinner_merge"])
         merged = merge_chunk_findings(chunk_results)
 
-        merge_prompt = f"""
+merge_prompt = f"""
 OUTPUT_LANGUAGE: {lang_choice}
 TARGET_QUERY: {ziel_frage or t["default_query"]}
 FOCUS: {zusatz_fokus or t["default_focus"]}
@@ -1567,9 +1567,9 @@ CHUNKS_AUDITED: {len(html_chunks)}
 MERGED_FINDINGS_JSON:
 {merged.model_dump_json()}
 
-ORIGINAL_HTML:
+ORIGINAL_HTML_EXCERPT:
 ---
-{html_payload[:MAX_ZEICHEN]}
+{html_payload[:8000]}
 ---
 """
         merge_resp = call_gemini_structured(
