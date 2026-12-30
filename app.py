@@ -8,6 +8,7 @@ from typing import List, Literal
 from urllib.parse import urlparse
 
 import streamlit as st
+import streamlit.components.v1 as components
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
@@ -91,7 +92,7 @@ def load_github_playbook(lang_code: str, token: str = "") -> tuple[str, str]:
 
 
 # ==============================================================================
-# 2. TEXT-EXTRAKTION (DATEI & URL)
+# 2. TEXT-EXTRAKTION (RICH-PASTE, DATEI & URL)
 # ==============================================================================
 def html_zu_strukturiertem_text(raw_html: str) -> str:
     """Extrahiert Haupttext und erhält H1–H6 sowie Listen grob als Markdown."""
@@ -165,6 +166,59 @@ def lade_text_von_url(url: str) -> tuple[str, str]:
     return raw.strip(), "URL (Text/Markdown)"
 
 
+def rich_paste_editor(labels: dict, height: int = 240) -> str:
+    """Ermöglicht Copy & Paste mit sichtbarer Formatierung (contenteditable)."""
+    component_html = f"""
+    <div style="font-family: system-ui, -apple-system, sans-serif;">
+      <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
+        <button type="button" onclick="fmt('bold')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;"><b>B</b></button>
+        <button type="button" onclick="fmt('italic')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;"><i>I</i></button>
+        <button type="button" onclick="fmt('formatBlock','H2')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;">H2</button>
+        <button type="button" onclick="fmt('formatBlock','H3')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;">H3</button>
+        <button type="button" onclick="fmt('insertUnorderedList')" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#f8fafc; cursor:pointer;">• List</button>
+        <button type="button" onclick="clearEditor()" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#fff; cursor:pointer;">{html.escape(labels["clear_btn"])}</button>
+      </div>
+      <div id="editor" contenteditable="true"
+           style="min-height:{height}px; max-height:420px; overflow:auto; padding:12px;
+                  border:1px solid #cbd5e1; border-radius:8px; background:#ffffff; color:#111827;
+                  line-height:1.55;">
+        {html.escape(labels["editor_placeholder"])}
+      </div>
+      <div style="margin-top:8px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+        <button type="button" onclick="copyHtmlToClipboard()"
+                style="padding:6px 12px; border-radius:6px; border:1px solid #4f46e5;
+                       background:#4f46e5; color:#fff; cursor:pointer; font-weight:600;">
+          {html.escape(labels["copy_html_btn"])}
+        </button>
+        <span id="status" style="font-size:12px; color:#4b5563;"></span>
+      </div>
+    </div>
+    <script>
+      function fmt(cmd, val = null) {{
+        document.execCommand(cmd, false, val);
+      }}
+      function clearEditor() {{
+        document.getElementById('editor').innerHTML = '';
+      }}
+      function copyHtmlToClipboard() {{
+        const htmlContent = document.getElementById('editor').innerHTML;
+        navigator.clipboard.writeText(htmlContent).then(() => {{
+          document.getElementById('status').textContent = {labels["copied_msg"]!r};
+        }}).catch(() => {{
+          document.getElementById('status').textContent = {labels["copy_err_msg"]!r};
+        }});
+      }}
+    </script>
+    """
+    components.html(component_html, height=height + 120, scrolling=False)
+    return st.text_area(
+        labels["paste_payload_label"],
+        height=140,
+        key="rich_paste_payload",
+        placeholder=labels["paste_payload_placeholder"],
+    )
+
+
 # ==============================================================================
 # 3. SPRACHKONFIGURATION (DE / EN)
 # ==============================================================================
@@ -173,12 +227,19 @@ UI_TEXT = {
         "title": "🚀 GEO- & Semantik-Auditor",
         "caption": "Gesamt-Audit in einem Durchlauf – Prüfung & Ausgabe in Deutsch oder Englisch.",
         "sidebar_header": "Einstellungen",
-        "lang_label": "Sprache (Check & Ausgabe)",
         "use_gh_label": "GitHub-Playbook als Datenquelle nutzen",
         "model_label": "KI-Modell",
         "query_label": "Ziel-Suchanfrage / Keyword (optional)",
         "focus_label": "Stil & Schwerpunkt (optional)",
-        "input_tabs": ["Markdown / Text", "Datei-Upload", "URL"],
+        "input_tabs": ["Formatiert / Text", "Datei-Upload", "URL"],
+        "input_modes": ["Formatierter Editor (Copy & Paste)", "Markdown / Plaintext"],
+        "editor_placeholder": "Hier formatierten Text einfügen (Strg+V / Cmd+V)...",
+        "copy_html_btn": "HTML für Audit kopieren",
+        "clear_btn": "Leeren",
+        "copied_msg": "HTML kopiert – jetzt unten einfügen.",
+        "copy_err_msg": "Kopieren fehlgeschlagen – bitte manuell markieren.",
+        "paste_payload_label": "Übernommener Text / HTML für das Audit",
+        "paste_payload_placeholder": "Nach 'HTML für Audit kopieren' hier einfügen (oder direkt Markdown/HTML einfügen)...",
         "text_label": "Dein Text (Markdown / strukturiert)",
         "text_placeholder": f"Text oder Markdown einfügen (50 bis {MAX_ZEICHEN:,} Zeichen)...",
         "upload_label": "Formatierte Datei laden (.md, .html, .txt)",
@@ -231,12 +292,19 @@ Stil- und Qualitätsprinzip:
         "title": "🚀 GEO & Semantic Auditor",
         "caption": "Full single-pass audit – check & output in English or German.",
         "sidebar_header": "Settings",
-        "lang_label": "Language (Check & Output)",
         "use_gh_label": "Use GitHub playbook as data source",
         "model_label": "AI Model",
         "query_label": "Target search query / keyword (optional)",
         "focus_label": "Style & focus (optional)",
-        "input_tabs": ["Markdown / Text", "File Upload", "URL"],
+        "input_tabs": ["Formatted / Text", "File Upload", "URL"],
+        "input_modes": ["Formatted Editor (Copy & Paste)", "Markdown / Plaintext"],
+        "editor_placeholder": "Paste formatted text here (Ctrl+V / Cmd+V)...",
+        "copy_html_btn": "Copy HTML for audit",
+        "clear_btn": "Clear",
+        "copied_msg": "HTML copied – paste it below.",
+        "copy_err_msg": "Copy failed – please select manually.",
+        "paste_payload_label": "Captured text / HTML for the audit",
+        "paste_payload_placeholder": "Paste here after 'Copy HTML for audit' (or paste Markdown/HTML directly)...",
         "text_label": "Your text (Markdown / structured)",
         "text_placeholder": f"Paste text or Markdown (50 to {MAX_ZEICHEN:,} characters)...",
         "upload_label": "Upload formatted file (.md, .html, .txt)",
@@ -536,11 +604,27 @@ format_hinweis = "Markdown / Text"
 source_url = ""
 
 with tab_txt:
-    rohtext = st.text_area(
-        t["text_label"],
-        height=280,
-        placeholder=t["text_placeholder"],
+    mode = st.radio(
+        "Input",
+        options=t["input_modes"],
+        horizontal=True,
+        label_visibility="collapsed",
     )
+    if mode == t["input_modes"][0]:
+        raw_payload = rich_paste_editor(t)
+        if raw_payload.strip():
+            if "<" in raw_payload and ">" in raw_payload:
+                rohtext = html_zu_strukturiertem_text(raw_payload)
+                format_hinweis = "Rich-Paste (HTML → strukturiert)"
+            else:
+                rohtext = raw_payload
+                format_hinweis = "Rich-Paste (Markdown/Text)"
+    else:
+        rohtext = st.text_area(
+            t["text_label"],
+            height=280,
+            placeholder=t["text_placeholder"],
+        )
 
 with tab_file:
     uploaded = st.file_uploader(
