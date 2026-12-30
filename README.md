@@ -45,8 +45,8 @@ Der Aufbau lief in mehreren praktischen Schritten, immer getrieben von echten Te
 
 ### Sidebar-Einstellungen im Detail
 
-- **Exhaustive Chunk-Prüfung (alle Absätze einzeln):** Zerlegt lange Inhalte in einzelne Abschnitte (Chunks) und prüft sie gründlich nacheinander[cite: 3]. Deaktiviert läuft der Text gebündelt schneller und schont API-Limits[cite: 3].
-- **KI-Modell:** Legt fest, welches Gemini-Modell für Audit, Merge und Master-Ausbau genutzt wird (Standard: `gemini-2.5-flash-lite`)[cite: 3]. Bei Rate-Limits oder Fehlern greift der Fallback-Mechanismus.
-- **Ziel-Suchanfrage / Keyword (optional):** Gibt dem Audit das Keyword oder die Frage mit, für die der Text optimiert werden soll[cite: 3].
-- **Stil & Schwerpunkt (optional):** Steuert Tonalität, Zielgruppe und inhaltlichen Fokus (z. B. journalistischer Fließtext, Zahlenbelege oder RAG-Tauglichkeit) für Prüfung und Master-Text[cite: 3].
+- **Exhaustive Chunk-Prüfung (alle Absätze einzeln):** Zerlegt lange Inhalte in einzelne Abschnitte (Chunks) und prüft sie gründlich nacheinander. Deaktiviert läuft der Text gebündelt schneller und schont API-Limits.
+- **KI-Modell:** Legt fest, welches Gemini-Modell für Audit, Merge und Master-Ausbau genutzt wird (Standard: `gemini-2.5-flash-lite`). Bei Rate-Limits oder Fehlern greift der Fallback-Mechanismus.
+- **Ziel-Suchanfrage / Keyword (optional):** Gibt dem Audit das Keyword oder die Frage mit, für die der Text optimiert werden soll.
+- **Stil & Schwerpunkt (optional):** Steuert Tonalität, Zielgruppe und inhaltlichen Fokus (z. B. journalistischer Fließtext, Zahlenbelege oder RAG-Tauglichkeit) für Prüfung und Master-Text.
 
