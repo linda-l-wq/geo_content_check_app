@@ -767,9 +767,11 @@ def rich_paste_auto_html_editor(labels: dict, height: int = 190) -> str:
           document.execCommand('insertHTML', false, clean);
           badgeEl.textContent = 'Rich-Text → HTML';
         }} else if (pastedText) {{
-          const converted = plainTextToHtml(pastedText);
+          const trimmed = pastedText.trim();
+          const looksLikeHtmlSource = /^\\s*(<!doctype html|<html|<(p|h[1-6]|ul|ol|li|div|section|article|blockquote|pre|table)\\b)/i.test(trimmed);
+          const converted = looksLikeHtmlSource ? sanitizeDomToHtml((() => {{ const d = document.createElement('div'); d.innerHTML = trimmed; return d; }})()) : plainTextToHtml(pastedText);
           document.execCommand('insertHTML', false, converted);
-          badgeEl.textContent = 'Text → HTML';
+          badgeEl.textContent = looksLikeHtmlSource ? 'HTML-Code bereinigt' : 'Text → HTML';
         }}
         syncEditorToHtml();
       }});
@@ -1529,7 +1531,7 @@ if start_clicked:
                 text=t["spinner_chunk"].format(idx=idx, total=len(html_chunks)),
             )
             if idx > 1:
-                time.sleep(1.2)
+                time.sleep(1.5)
 
             chunk_prompt = f"""
 SECTION: {idx} of {len(html_chunks)}
@@ -1558,7 +1560,7 @@ HTML_SECTION_TO_AUDIT:
         progress.progress(len(html_chunks) / (len(html_chunks) + 1), text=t["spinner_merge"])
         merged = merge_chunk_findings(chunk_results)
 
-merge_prompt = f"""
+        merge_prompt = f"""
 OUTPUT_LANGUAGE: {lang_choice}
 TARGET_QUERY: {ziel_frage or t["default_query"]}
 FOCUS: {zusatz_fokus or t["default_focus"]}
