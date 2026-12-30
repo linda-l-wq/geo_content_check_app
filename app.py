@@ -940,6 +940,7 @@ Du bist ein präziser, fairer GEO- & Semantik-Auditor. Prüfe den übergebenen H
 STRIKTE ANTI-FEHLALARM-REGELN (ZWINGEND EINHALTEN):
 - KEIN KORREKTORAT / KEINE WHITESPACE- ODER HTML-SYNTAX-KRITIK: Bemängle keine angeblich fehlenden Leerzeichen, doppelten Leerzeichen, fehlenden Zeilenumbrüche, `<br>`/`<p>`-Umbrüche oder kaputten HTML-Tags aus dem Parser.
 - IGNORIERE UI-/SCRAPING-ARTEFAKTE: Isolierte Button- oder UI-Labels aus dem Scraping (z. B. „Toggle“, „Menü“, „Teilen“, „Kopieren“, „Drucken“, „Schließen“, „Mehr lesen“) sind KEIN Befund.
+- KEINE BEFUNDE OHNE HANDLUNGSBEDARF: Wenn eine Entität oder Textstelle bereits klar ist und keine Änderung erforderlich ist, gib sie gar nicht erst aus (überspringe sie komplett).
 - ERFINDE KEINE FEHLER: Wenn ein Satz oder Absatz bereits klar, präzise und gut strukturiert ist, gib KEINEN Befund dafür aus.
 - Melde ausschließlich echte semantische, inhaltliche oder strukturelle GEO-Hebel mit spürbarem Mehrwert für KI-Antwortsysteme.
 - Antworte ausschließlich auf DEUTSCH. Erfinde keine Statistiken oder Studien; nutze [Platzhalter].
@@ -947,6 +948,7 @@ STRIKTE ANTI-FEHLALARM-REGELN (ZWINGEND EINHALTEN):
         "merge_sys_prompt": """
 Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus allen Abschnitten gesammelten GEO-Befunde zu einem konsistenten Gesamtbericht zusammen.
 - Verwirf triviale Schein-Befunde über Leerzeichen, Zeilenumbrüche, HTML-Tags, UI-Labels („Toggle“, „Menü“, „Teilen“) oder bloße Zeichensetzung konsequent.
+- Entferne alle Entitäten und Befunde ohne Handlungsbedarf (z. B. „Klar“, „Keine Änderung erforderlich“).
 - Behalte alle echten inhaltlichen, semantischen und strukturellen GEO-Befunde bei (exakte Duplikate zusammenführen).
 - Erstelle einen flüssigen, GEO-optimierten `komplett_optimierter_text` in sauberem Markdown auf DEUTSCH.
 - Nutze [Platzhalter] für fehlende Fakten/Quellen.
@@ -1025,6 +1027,7 @@ You are an accurate, fair GEO & semantic auditor. Audit the provided HTML sectio
 STRICT ANTI-FALSE-POSITIVE RULES (MANDATORY):
 - NO WHITESPACE OR HTML-SYNTAX NITPICKING: Do not report alleged missing spaces, extra spaces, missing line breaks, `<br>`/`<p>` artifacts, or broken parser HTML tags.
 - IGNORE UI/SCRAPING ARTIFACTS: Isolated button or UI labels from scraping (e.g. "Toggle", "Menu", "Share", "Copy", "Print", "Close", "Read more") are NOT findings.
+- NO ACTION-NEEDED, NO OUTPUT: Omit any entity or passage that is already clear and requires no changes.
 - DO NOT INVENT ERRORS: If a passage is already clear, precise, and well-structured, return NO finding for it.
 - Only report genuine semantic, factual, or structural GEO improvements that meaningfully aid AI answer engines.
 - Output strictly in ENGLISH. Do not fabricate statistics or studies; use [brackets].
@@ -1032,6 +1035,7 @@ STRICT ANTI-FALSE-POSITIVE RULES (MANDATORY):
         "merge_sys_prompt": """
 You are a managing editor for Generative Engine Optimization (GEO). Merge all section-level GEO findings into one consistent audit report.
 - Strictly discard any trivial findings complaining about spaces, line breaks, HTML tags, UI labels ("Toggle", "Menu", "Share"), or minor punctuation.
+- Drop any entities or findings with no action needed (e.g. "Clear", "No changes needed").
 - Retain all genuine semantic, factual, and structural GEO findings (deduplicating exact repeats).
 - Produce a fluent, GEO-optimized `komplett_optimierter_text` in clean Markdown in ENGLISH.
 - Use [brackets] for missing facts/sources.
@@ -1097,9 +1101,26 @@ UI_ARTIFACT_RE = re.compile(
     r"^\s*(toggle|menu|menü|share|teilen|copy|kopieren|print|drucken|close|schließen|read more|mehr lesen)\s*$",
     re.I,
 )
+NO_ACTION_STATUS_RE = re.compile(
+    r"^\s*(klar|ok|okay|passt|gut|valid|verified|kein handlungsbedarf|keine änderung|no action|clear)\s*$",
+    re.I,
+)
+NO_ACTION_TEXT_RE = re.compile(
+    r"\b(keine änderung erforderlich|kein handlungsbedarf|bereits klar|no changes? needed|no action required)\b",
+    re.I,
+)
 ENTITY_STOPWORDS = {
     "du", "ihr", "wir", "ich", "sie", "er", "es", "das heißt", "das heisst", "unser bisheriges system",
 }
+
+
+def ist_entitaet_ohne_bedarf(item: EntitaetenSemantikBefund) -> bool:
+    """Filtert Einträge heraus, bei denen semantisch alles klar ist und nichts geändert werden muss."""
+    status = (item.status or "").strip()
+    if NO_ACTION_STATUS_RE.match(status):
+        return True
+    kombi = f"{item.semantische_pruefung} {item.empfohlene_prazisierung}".strip()
+    return bool(NO_ACTION_TEXT_RE.search(kombi))
 
 
 def ist_fehlalarm(stelle: GeoStelle) -> bool:
@@ -1107,7 +1128,9 @@ def ist_fehlalarm(stelle: GeoStelle) -> bool:
     if UI_ARTIFACT_RE.match((stelle.original_zitat or "").strip()):
         return True
     kombi = f"{stelle.original_zitat} {stelle.warum_problematisch} {stelle.wie_optimieren}"
-    return bool(FALSE_POSITIVE_PATTERNS.search(kombi) or HTML_NOISE_RE.search(kombi))
+    if FALSE_POSITIVE_PATTERNS.search(kombi) or HTML_NOISE_RE.search(kombi):
+        return True
+    return bool(NO_ACTION_TEXT_RE.search(f"{stelle.warum_problematisch} {stelle.wie_optimieren}"))
 
 
 def bereinige_dateinamen(titel: str) -> str:
@@ -1133,8 +1156,15 @@ def merge_chunk_findings(chunk_results: List[ChunkAuditFindings]) -> ChunkAuditF
 
     for res in chunk_results:
         for e in res.entitaeten_semantik_check:
+            if ist_entitaet_ohne_bedarf(e):
+                continue
             k = norm_key(e.entitaet_oder_begriff)
-            if k and k not in ENTITY_STOPWORDS and not UI_ARTIFACT_RE.match(e.entitaet_oder_begriff.strip()) and k not in entities_map:
+            if (
+                k
+                and k not in ENTITY_STOPWORDS
+                and not UI_ARTIFACT_RE.match(e.entitaet_oder_begriff.strip())
+                and k not in entities_map
+            ):
                 entities_map[k] = e
         for s in res.optimierungs_stellen:
             if ist_fehlalarm(s):
@@ -1624,8 +1654,12 @@ ORIGINAL_HTML_EXCERPT:
         ),
         merged,
     ])
-    report.entitaeten_semantik_check = merged_final.entitaeten_semantik_check
-    report.optimierungs_stellen = merged_final.optimierungs_stellen
+    report.entitaeten_semantik_check = [
+        e for e in merged_final.entitaeten_semantik_check if not ist_entitaet_ohne_bedarf(e)
+    ]
+    report.optimierungs_stellen = [
+        s for s in merged_final.optimierungs_stellen if not ist_fehlalarm(s)
+    ]
     report.fehlende_geo_bausteine = merged_final.fehlende_geo_bausteine
 
     report_html = erstelle_report_html(
