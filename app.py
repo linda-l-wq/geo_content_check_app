@@ -220,7 +220,7 @@ def split_into_chunks(
 
 
 def rich_paste_editor(labels: dict, height: int = 240) -> str:
-    """Ermöglicht Copy & Paste mit sichtbarer Formatierung + HTML-Erkennung."""
+    """Ermöglicht Copy & Paste mit sichtbarer Formatierung + direktem Kopier-Button."""
     component_html = f"""
     <div style="font-family: system-ui, -apple-system, sans-serif;">
       <div style="display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap;">
@@ -232,42 +232,31 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
         <button type="button" onclick="clearEditor()" style="padding:4px 9px; border-radius:5px; border:1px solid #cbd5e1; background:#fff; cursor:pointer;">{html.escape(labels["clear_btn"])}</button>
       </div>
       <div id="editor" contenteditable="true"
-           style="min-height:{height}px; max-height:420px; overflow:auto; padding:12px;
+           style="min-height:{height}px; max-height:280px; overflow:auto; padding:12px;
                   border:1px solid #cbd5e1; border-radius:8px; background:#ffffff; color:#111827;
                   line-height:1.55;">
         {html.escape(labels["editor_placeholder"])}
       </div>
-      <div style="margin-top:8px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+      <div style="margin-top:10px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
         <button type="button" onclick="copyHtmlToClipboard()"
-                style="padding:6px 12px; border-radius:6px; border:1px solid #4f46e5;
+                style="padding:7px 14px; border-radius:6px; border:1px solid #4f46e5;
                        background:#4f46e5; color:#fff; cursor:pointer; font-weight:600;">
           {html.escape(labels["copy_html_btn"])}
         </button>
-        <span id="status" style="font-size:12px; color:#4b5563;"></span>
+        <span id="status" style="font-size:12px; color:#374151;"></span>
       </div>
-      <textarea id="html_source" readonly
-                style="width:100%; height:72px; margin-top:8px; font-family:monospace; font-size:11px;
-                       border:1px solid #e2e8f0; border-radius:6px; padding:8px; background:#f8fafc; color:#334155;"
-                placeholder="{html.escape(labels["html_source_placeholder"])}"></textarea>
     </div>
     <script>
       const editor = document.getElementById('editor');
-      const htmlSource = document.getElementById('html_source');
       const statusEl = document.getElementById('status');
-
-      function syncHtmlSource() {{
-        htmlSource.value = editor.innerHTML.trim();
-      }}
 
       function fmt(cmd, val = null) {{
         editor.focus();
         document.execCommand(cmd, false, val);
-        syncHtmlSource();
       }}
 
       function clearEditor() {{
         editor.innerHTML = '';
-        htmlSource.value = '';
         statusEl.textContent = '';
       }}
 
@@ -277,32 +266,28 @@ def rich_paste_editor(labels: dict, height: int = 240) -> str:
         if (pastedHtml) {{
           e.preventDefault();
           document.execCommand('insertHTML', false, pastedHtml);
-          setTimeout(() => {{
-            syncHtmlSource();
-            statusEl.textContent = {labels["html_detected_msg"]!r};
-          }}, 0);
-        }} else {{
-          setTimeout(syncHtmlSource, 0);
+          statusEl.textContent = {labels["html_detected_msg"]!r};
         }}
       }});
 
-      editor.addEventListener('input', syncHtmlSource);
-
       function copyHtmlToClipboard() {{
-        syncHtmlSource();
-        const htmlContent = htmlSource.value;
+        const htmlContent = editor.innerHTML.trim();
         if (!htmlContent) return;
         navigator.clipboard.writeText(htmlContent).then(() => {{
           statusEl.textContent = {labels["copied_msg"]!r};
         }}).catch(() => {{
-          htmlSource.select();
+          const ta = document.createElement('textarea');
+          ta.value = htmlContent;
+          document.body.appendChild(ta);
+          ta.select();
           document.execCommand('copy');
+          document.body.removeChild(ta);
           statusEl.textContent = {labels["copied_msg"]!r};
         }});
       }}
     </script>
     """
-    components.html(component_html, height=height + 205, scrolling=False)
+    components.html(component_html, height=405, scrolling=True)
     return st.text_area(
         labels["paste_payload_label"],
         height=140,
@@ -327,12 +312,10 @@ UI_TEXT = {
         "input_tabs": ["Formatiert / Text", "Datei-Upload", "URL"],
         "input_modes": ["Formatierter Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Hier formatierten Text einfügen (Strg+V / Cmd+V)...",
-        "html_source_placeholder": "Erkanntes HTML erscheint hier automatisch beim Einfügen...",
         "html_detected_msg": "HTML erkannt – bitte unten einfügen oder kopieren.",
         "copy_html_btn": "HTML für Audit kopieren",
         "clear_btn": "Leeren",
         "copied_msg": "HTML kopiert – jetzt unten einfügen.",
-        "copy_err_msg": "Kopieren fehlgeschlagen – bitte manuell markieren.",
         "paste_payload_label": "Übernommener Text / HTML für das Audit",
         "paste_payload_placeholder": "Nach 'HTML für Audit kopieren' hier einfügen (oder direkt Markdown/HTML einfügen)...",
         "text_label": "Dein Text (Markdown / strukturiert)",
@@ -414,12 +397,10 @@ Du bist Chefredakteur für Generative Engine Optimization (GEO). Führe die aus 
         "input_tabs": ["Formatted / Text", "File Upload", "URL"],
         "input_modes": ["Formatted Editor (Copy & Paste)", "Markdown / Plaintext"],
         "editor_placeholder": "Paste formatted text here (Ctrl+V / Cmd+V)...",
-        "html_source_placeholder": "Detected HTML appears here automatically on paste...",
         "html_detected_msg": "HTML detected – paste it below or copy.",
         "copy_html_btn": "Copy HTML for audit",
         "clear_btn": "Clear",
         "copied_msg": "HTML copied – paste it below.",
-        "copy_err_msg": "Copy failed – please select manually.",
         "paste_payload_label": "Captured text / HTML for the audit",
         "paste_payload_placeholder": "Paste here after 'Copy HTML for audit' (or paste Markdown/HTML directly)...",
         "text_label": "Your text (Markdown / structured)",
